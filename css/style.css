@@ -2268,3 +2268,15 @@ body {
     }
 
 }
+.leaflet-draw-tooltip {
+    margin-right: 20px !important;
+    margin-left: unset !important;
+}
+.leaflet-draw-tooltip:before {
+    border-left: 6px solid black !important;
+    border-left-color: rgba(0, 0, 0, 0.5) !important;
+    right: -7px !important;
+    border-right: unset !important;
+    border-right-color: unset !important;
+    left: unset !important;    
+}
