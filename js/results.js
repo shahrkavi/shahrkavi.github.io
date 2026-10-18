@@ -1599,7 +1599,7 @@ tbody.innerHTML = currentResults.map(item => `
             btn.addEventListener('click', () => removeFromCart(btn.dataset.id));
         });
         tbody.querySelectorAll('.btn-download').forEach(btn => {
-            btn.addEventListener('click', () => withButtonLoading(btn, () => showBandDownloadModal(btn.dataset.id), 'در حال دریافت لینک‌ها...'));
+            btn.addEventListener('click', () => withButtonLoading(btn, () => showBandDownloadModal(btn.dataset.id), ''));
         });
         tbody.querySelectorAll('.btn-metadata').forEach(btn => {
             btn.addEventListener('click', () => showMetadata(btn.dataset.id));
@@ -1961,7 +1961,15 @@ tbody.innerHTML = currentResults.map(item => `
         showToast('در حال دریافت لینک‌های دانلود...', 'info');
 
         return fetch(`${API_BASE}/landsat/download-links?${params}`)
-            .then(res => res.json())
+            .then(async res => {
+                // Surface the backend's own explanation (e.g. SAS throttling)
+                // instead of a generic "no links found" message.
+                const data = await res.json().catch(() => null);
+                if (!res.ok) {
+                    throw new Error((data && data.detail) || `خطا در دریافت لینک‌ها (${res.status})`);
+                }
+                return data;
+            })
             .then(response => {
                 if (!response.success || !response.links || response.links.length === 0) {
                     showToast('لینک دانلودی یافت نشد', 'error');
@@ -2025,9 +2033,13 @@ tbody.innerHTML = currentResults.map(item => `
                 const modal = new bootstrap.Modal(modalEl);
                 modal.show();
                 modalEl.addEventListener('hidden.bs.modal', () => modalEl.remove());
+
+                if (Array.isArray(response.skipped) && response.skipped.length > 0) {
+                    showToast(`لینک برخی باندها موقتاً دریافت نشد: ${response.skipped.join(', ')}`, 'warning');
+                }
             })
             .catch(error => {
-                showToast('خطا در دریافت لینک‌های دانلود', 'error');
+                showToast(error && error.message ? error.message : 'خطا در دریافت لینک‌های دانلود', 'error');
                 console.error('Band download links error:', error);
             });
     }

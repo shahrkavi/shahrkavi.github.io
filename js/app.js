@@ -716,7 +716,7 @@ function withButtonLoading(btn, task, label) {
     const originalHtml = btn.innerHTML;
     const wasDisabled = btn.disabled;
     btn.disabled = true;
-    btn.innerHTML = `<span class="spinner-border spinner-border-sm me-1"></span> ${label || 'در حال بارگذاری...'}`;
+    btn.innerHTML = `<span class="spinner-border spinner-border-sm me-1"></span> ${label || ' '}`;
     return Promise.resolve()
         .then(task)
         .finally(() => {

@@ -27,6 +27,7 @@ import uuid
 import math
 import random
 import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -60,6 +61,16 @@ STAC_RETRIES = 3
 DOWNLOAD_RETRIES = 4
 DOWNLOAD_BACKOFF_BASE = 2  # exponential backoff: 2s, 4s, 8s
 SAS_SIGN_RETRIES = 3
+# The public SAS service is shared infrastructure and throttles aggressively
+# (HTTP 429). Extra attempts with backoff are needed so a single throttled
+# response does not fail an entire multi-band download request.
+SAS_SIGN_THROTTLE_RETRIES = 4
+SAS_SIGN_BACKOFF_BASE = 1.5   # 1.5s, 3s, 6s, 12s, ...
+SAS_SIGN_MAX_BACKOFF = 20     # cap a single sleep, in seconds
+# Signed URLs stay valid for ~24h; cache them so reopening the download modal
+# does not re-sign every band of the same scene.
+SAS_TOKEN_CACHE_TTL = 20 * 60  # 20 minutes
+SAS_SIGN_MAX_WORKERS = 4       # concurrent sign requests per batch
 
 # === Shared HTTP session with connection pooling ===
 _http_session: Optional[requests.Session] = None
@@ -829,10 +840,78 @@ def fetch_stac_item(scene_id: str) -> Optional[dict]:
         return None
 
 
-def sign_asset_url(href: str) -> str:
+# === Signed-URL cache ===
+# Signing is a network round-trip per asset, and the public SAS service rate
+# limits shared clients. Tokens stay valid for ~24h, so a short-lived
+# in-process cache removes almost all repeat traffic (e.g. every time the
+# download modal is reopened for the same scene).
+_signed_url_cache: Dict[str, Tuple[str, float]] = {}
+_signed_url_cache_lock = threading.Lock()
+SIGNED_URL_CACHE_MAX_ENTRIES = 4096
+
+
+def _get_cached_signed_url(href: str) -> Optional[str]:
+    with _signed_url_cache_lock:
+        entry = _signed_url_cache.get(href)
+        if not entry:
+            return None
+        url, expires_at = entry
+        if time.time() >= expires_at:
+            _signed_url_cache.pop(href, None)
+            return None
+        return url
+
+
+def _set_cached_signed_url(href: str, signed: str, ttl: float) -> None:
+    if ttl <= 0:
+        return
+    with _signed_url_cache_lock:
+        _signed_url_cache[href] = (signed, time.time() + ttl)
+        # Bound memory by evicting expired entries once the cache grows large.
+        if len(_signed_url_cache) > SIGNED_URL_CACHE_MAX_ENTRIES:
+            now = time.time()
+            for key in [k for k, (_, exp) in _signed_url_cache.items() if exp <= now]:
+                _signed_url_cache.pop(key, None)
+
+
+def _token_ttl_from_response(data: dict) -> float:
+    """Seconds a freshly signed URL may be reused, from its advertised expiry."""
+    expiry = data.get("msft:expiry")
+    if not expiry:
+        return float(SAS_TOKEN_CACHE_TTL)
+    try:
+        expires_at = datetime.fromisoformat(str(expiry).replace("Z", "+00:00"))
+        remaining = (expires_at - datetime.now(timezone.utc)).total_seconds()
+    except ValueError:
+        return float(SAS_TOKEN_CACHE_TTL)
+    # Keep a safety margin and never exceed the configured TTL.
+    return max(0.0, min(float(SAS_TOKEN_CACHE_TTL), remaining - 60))
+
+
+def _sign_backoff_seconds(resp: Optional[requests.Response], attempt: int) -> float:
+    """Backoff delay, honouring Retry-After when the server sends one."""
+    if resp is not None:
+        retry_after = resp.headers.get("Retry-After")
+        if retry_after:
+            try:
+                return max(0.0, min(float(retry_after), SAS_SIGN_MAX_BACKOFF))
+            except (TypeError, ValueError):
+                pass
+    return min(SAS_SIGN_BACKOFF_BASE * (2 ** attempt), SAS_SIGN_MAX_BACKOFF)
+
+
+# HTTP statuses that mean "back off and try again", not "this request is bad".
+SAS_TRANSIENT_STATUSES = {429, 500, 502, 503, 504}
+
+
+def sign_asset_url(href: str, use_cache: bool = True) -> str:
     """
     Sign a Planetary Computer blob URL with a short-lived SAS token.
     No account / API key is required for public collections.
+
+    Throttled responses (429/503) are retried with exponential backoff and
+    ``Retry-After`` support, and successful signatures are cached so repeated
+    requests for the same asset do not hit the SAS service again.
     """
     if not href:
         return href
@@ -845,33 +924,74 @@ def sign_asset_url(href: str) -> str:
     if "blob.core.windows.net" not in href:
         return href
 
+    if use_cache:
+        cached = _get_cached_signed_url(href)
+        if cached:
+            return cached
+
     session = _get_http_session()
+    attempts = SAS_SIGN_RETRIES + SAS_SIGN_THROTTLE_RETRIES
     last_exc: Optional[Exception] = None
-    for attempt in range(SAS_SIGN_RETRIES):
+
+    for attempt in range(attempts):
+        resp: Optional[requests.Response] = None
         try:
             resp = session.get(
                 SAS_SIGN_URL,
                 params={"href": href},
                 timeout=30,
             )
+            if resp.status_code in SAS_TRANSIENT_STATUSES:
+                last_exc = requests.exceptions.HTTPError(
+                    f"{resp.status_code} Client Error: {resp.reason} for url: {resp.url}",
+                    response=resp,
+                )
+                if attempt < attempts - 1:
+                    wait = _sign_backoff_seconds(resp, attempt)
+                    log.warning(
+                        "SAS signing throttled (%d) on attempt %d/%d — retrying in %.1fs",
+                        resp.status_code, attempt + 1, attempts, wait,
+                    )
+                    time.sleep(wait)
+                    continue
+                break
+
             resp.raise_for_status()
             data = resp.json()
-            return data.get("href", href)
+            signed = data.get("href", href)
+            if use_cache and signed and signed != href:
+                _set_cached_signed_url(href, signed, _token_ttl_from_response(data))
+            return signed
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
             last_exc = exc
-            if attempt < SAS_SIGN_RETRIES - 1:
-                log.warning("SAS signing attempt %d/%d failed: %s — retrying", attempt + 1, SAS_SIGN_RETRIES, exc)
-                time.sleep(1 + attempt)
-        except Exception as exc:
+            if attempt < attempts - 1:
+                wait = _sign_backoff_seconds(None, attempt)
+                log.warning(
+                    "SAS signing attempt %d/%d failed: %s — retrying in %.1fs",
+                    attempt + 1, attempts, exc, wait,
+                )
+                time.sleep(wait)
+        except requests.exceptions.HTTPError as exc:
             raise RuntimeError(f"SAS signing failed: {str(exc)}") from exc
-    raise RuntimeError(f"SAS signing failed after {SAS_SIGN_RETRIES} attempts: {str(last_exc)}")
+        except requests.exceptions.RequestException as exc:
+            raise RuntimeError(f"SAS signing failed: {str(exc)}") from exc
+
+    raise RuntimeError(f"SAS signing failed after {attempts} attempts: {str(last_exc)}")
 
 
-def resolve_asset_hrefs(item: dict, asset_keys: List[str], family: str = "landsat") -> Dict[str, str]:
-    """Extract and SAS-sign download URLs for requested assets."""
+def resolve_asset_hrefs(item: dict, asset_keys: List[str], family: str = "landsat",
+                        strict: bool = False) -> Dict[str, str]:
+    """
+    Extract and SAS-sign download URLs for requested assets.
+
+    Signing runs concurrently (the SAS endpoint signs one asset per request)
+    and individual failures are tolerated unless ``strict`` is set — a single
+    throttled band should not fail an entire download modal.
+    """
     assets = item.get("assets", {})
-    result = {}
 
+    # Resolve the asset hrefs up front so the network calls can run in parallel.
+    pending: Dict[str, str] = {}
     for key in asset_keys:
         mpc_key = map_asset_key(key, family)
         asset = assets.get(mpc_key) or assets.get(key)
@@ -882,9 +1002,38 @@ def resolve_asset_hrefs(item: dict, asset_keys: List[str], family: str = "landsa
         if not href:
             continue
 
-        result[key] = sign_asset_url(href)
+        pending[key] = href
 
-    return result
+    if not pending:
+        return {}
+
+    result: Dict[str, str] = {}
+
+    def _sign(key: str, href: str) -> None:
+        try:
+            result[key] = sign_asset_url(href)
+        except RuntimeError as exc:
+            if strict:
+                raise
+            log.warning("Skipping asset %s (%s): %s", key, href, exc)
+
+    if len(pending) == 1 or SAS_SIGN_MAX_WORKERS <= 1:
+        for key, href in pending.items():
+            _sign(key, href)
+        return {k: result[k] for k in pending if k in result}
+
+    with ThreadPoolExecutor(max_workers=min(SAS_SIGN_MAX_WORKERS, len(pending))) as pool:
+        futures = {pool.submit(_sign, key, href): key for key, href in pending.items()}
+        try:
+            for future in as_completed(futures):
+                future.result()
+        except RuntimeError:
+            for future in futures:
+                future.cancel()
+            raise
+
+    # Preserve the caller's requested asset order.
+    return {k: result[k] for k in pending if k in result}
 
 
 def get_asset_calibration(item: dict, asset_key: str, family: str) -> tuple[float, float]:
@@ -1550,6 +1699,20 @@ async def get_download_links(
         raise HTTPException(status_code=502, detail=str(e))
 
     if not signed:
+        # Assets exist on the item but none could be signed: report the
+        # signing/throttling problem instead of pretending the bands are missing.
+        present = [
+            b for b in requested
+            if (assets.get(map_asset_key(b, family)) or assets.get(b))
+        ]
+        if present:
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    "سرویس امضای لینک‌های دانلود (Planetary Computer) موقتاً پاسخ نمی‌دهد. "
+                    "لطفاً چند لحظه بعد دوباره تلاش کنید."
+                ),
+            )
         raise HTTPException(
             status_code=404,
             detail=f"هیچ باندی برای دانلود یافت نشد. موجود: {', '.join(sorted(available_keys))}",
@@ -1571,11 +1734,18 @@ async def get_download_links(
             "filename": filename,
         })
 
+    # Bands that exist on the item but were dropped because signing failed.
+    skipped = [
+        b for b in requested
+        if b not in signed and (assets.get(map_asset_key(b, family)) or assets.get(b))
+    ]
+
     return JSONResponse(content={
         "success": True,
         "scene_id": item.get("id", scene_id),
         "links": links,
         "total": len(links),
+        "skipped": skipped,
     })
 
 
@@ -1879,7 +2049,7 @@ def _run_job(job_id: str, request: ProcessRequest) -> None:
 
             for item, item_scene_id in zip(items, scene_ids):
                 try:
-                    asset_urls = resolve_asset_hrefs(item, required_bands, family)
+                    asset_urls = resolve_asset_hrefs(item, required_bands, family, strict=True)
                 except RuntimeError as e:
                     raise RuntimeError(str(e))
 
