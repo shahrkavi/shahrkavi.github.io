@@ -18,8 +18,15 @@ TimeoutStopSec=30
 # with a memory error instead of starving the whole server. Raise on bigger
 # machines (e.g. MemoryMax=2G on a 4 GB+ instance).
 MemoryMax=850M
+# Bound swap usage too: without this a ballooning job fills the swapfile and
+# the resulting I/O storm wedges sshd/nginx and the whole box (504s).
+MemorySwapMax=512M
 # Be killed before nginx/ssh if the machine as a whole runs out of memory.
 OOMScoreAdjust=500
+# Keep sshd/nginx responsive while jobs crunch: yield CPU and I/O priority.
+Nice=5
+CPUWeight=50
+IOWeight=50
 ReadWritePaths=/opt/shahrkavi/fastapi/cache /opt/shahrkavi/fastapi/downloads /opt/shahrkavi/fastapi/bin/cache
 
 [Install]
