@@ -24,7 +24,8 @@ RUN mkdir -p cache downloads
 # Download the pinned GEHistoricalImagery Linux x64 binary if not already present
 RUN if [ ! -f bin/GEHistoricalImagery ]; then \
         mkdir -p bin && \
-        curl -fL https://github.com/Mbucari/GEHistoricalImagery/releases/download/v0.7.1/GEHistoricalImagery.0.7.1-linux-x64.tar.gz \
+        GEH_ARCH=$(dpkg --print-architecture | sed 's/amd64/x64/') && \
+        curl -fL https://github.com/Mbucari/GEHistoricalImagery/releases/download/v0.7.1/GEHistoricalImagery.0.7.1-linux-${GEH_ARCH}.tar.gz \
             -o /tmp/geh.tar.gz && \
         tar -xzf /tmp/geh.tar.gz -C bin && \
         chmod +x bin/GEHistoricalImagery && \

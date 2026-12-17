@@ -36,9 +36,9 @@ instance (1 OCPU / 1 GB RAM, Ubuntu 22.04/24.04):
 - **Swap is not optional on 1 GB.** The bootstrap script adds a 2 GB swap
   file and sets `vm.swappiness=10`. Raster/GDAL jobs can exceed RAM and
   rely on it.
-- **Memory guardrail.** `deploy/shahrkavi.service` caps the app at 850 MB
-  RAM so an oversized job fails instead of taking the server down. Raise the
-  cap on larger instances.
+- **Memory guardrail.** The bootstrap sizes `MemoryMax`/`MemorySwapMax` from
+  the installed RAM (850 MB on a 1 GB box, 8 GB on a 12 GB box) so an
+  oversized job fails instead of taking the server down.
 - **Traffic database on the second instance.** Always Free includes a second
   micro instance; run the PostGIS traffic database there (1 GB is too tight
   for app + database). See [`deploy/traffic-README.md`](traffic-README.md).

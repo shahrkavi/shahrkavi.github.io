@@ -26,9 +26,24 @@ APP_GROUP="shahrkavi"
 APP_DIR="${APP_DIR:-/opt/shahrkavi}"
 REPO_URL="${REPO_URL:-https://github.com/shahrkavi/shahrkavi.github.io.git}"
 GEH_VERSION="0.7.1"
-GEH_URL="https://github.com/Mbucari/GEHistoricalImagery/releases/download/v${GEH_VERSION}/GEHistoricalImagery.${GEH_VERSION}-linux-x64.tar.gz"
+GEH_ARCH="$(uname -m)"
+case "$GEH_ARCH" in
+    aarch64|arm64) GEH_ARCH="arm64" ;;
+    *)              GEH_ARCH="x64" ;;
+esac
+GEH_URL="https://github.com/Mbucari/GEHistoricalImagery/releases/download/v${GEH_VERSION}/GEHistoricalImagery.${GEH_VERSION}-linux-${GEH_ARCH}.tar.gz"
 SWAP_FILE="/swapfile-shahrkavi"
-SWAP_SIZE="2G"
+# Size resources from installed RAM instead of hardcoding values for one box.
+TOTAL_MEM_MB=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
+if [ "$TOTAL_MEM_MB" -ge 8192 ]; then
+    SWAP_SIZE="4G";  LIMIT_MEM="8G";  LIMIT_SWAP="2G"
+elif [ "$TOTAL_MEM_MB" -ge 4096 ]; then
+    SWAP_SIZE="3G";  LIMIT_MEM="2500M"; LIMIT_SWAP="1G"
+elif [ "$TOTAL_MEM_MB" -ge 2048 ]; then
+    SWAP_SIZE="2G";  LIMIT_MEM="1500M"; LIMIT_SWAP="768M"
+else
+    SWAP_SIZE="2G";  LIMIT_MEM="850M";  LIMIT_SWAP="512M"
+fi
 
 step() { printf '\n==> %s\n' "$*"; }
 
@@ -83,7 +98,7 @@ sudo -u "$APP_USER" mkdir -p \
     "$APP_DIR/fastapi/downloads" \
     "$APP_DIR/fastapi/bin/cache"
 
-step "6/9 GEHistoricalImagery v${GEH_VERSION} (linux-x64)"
+step "6/9 GEHistoricalImagery v${GEH_VERSION} (linux-${GEH_ARCH})"
 if [ -x "$APP_DIR/fastapi/bin/GEHistoricalImagery" ]; then
     echo "already installed: $APP_DIR/fastapi/bin/GEHistoricalImagery"
 else
@@ -110,6 +125,14 @@ chmod 600 "$APP_DIR/fastapi/.env"
 
 step "8/9 systemd service"
 cp "$APP_DIR/deploy/shahrkavi.service" /etc/systemd/system/shahrkavi.service
+# Per-box resource limits (derived from installed RAM in the header section).
+mkdir -p /etc/systemd/system/shahrkavi.service.d
+cat > /etc/systemd/system/shahrkavi.service.d/limits.conf <<EOF
+[Service]
+MemoryMax=$LIMIT_MEM
+MemorySwapMax=$LIMIT_SWAP
+EOF
+echo "resource limits: MemoryMax=$LIMIT_MEM MemorySwapMax=$LIMIT_SWAP (RAM: ${TOTAL_MEM_MB}MB, swap: $SWAP_SIZE)"
 systemctl daemon-reload
 systemctl enable --now shahrkavi
 ok=0
