@@ -11,8 +11,6 @@ build/
 fastapi/.env/
 venv/
 .venv/
-!.env.example
-fastapi/.env.example
 
 # Node
 node_modules/
@@ -78,9 +76,10 @@ crop_err2.txt
 .serena/
 .mimocode/
 
-# Empty env files
+# Empty env files (the committed env template must stay visible)
 .env
 .env.*
+!.env.example
 
 opencodes.md
 agents.txt
