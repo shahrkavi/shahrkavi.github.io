@@ -128,6 +128,8 @@ shahrkavi/
 ├── docker-compose.yml
 ├── deploy/
 │   ├── README.md
+│   ├── traffic-README.md
+│   ├── bootstrap.sh
 │   ├── nginx.conf
 │   └── shahrkavi.service
 └── .github/workflows/

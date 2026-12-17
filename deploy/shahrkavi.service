@@ -14,6 +14,12 @@ ExecStart=/opt/shahrkavi/venv/bin/uvicorn main:app --host 127.0.0.1 --port 8000 
 Restart=always
 RestartSec=5
 TimeoutStopSec=30
+# Memory guardrail for 1 GB instances: one oversized raster/GDAL job fails
+# with a memory error instead of starving the whole server. Raise on bigger
+# machines (e.g. MemoryMax=2G on a 4 GB+ instance).
+MemoryMax=850M
+# Be killed before nginx/ssh if the machine as a whole runs out of memory.
+OOMScoreAdjust=500
 ReadWritePaths=/opt/shahrkavi/fastapi/cache /opt/shahrkavi/fastapi/downloads /opt/shahrkavi/fastapi/bin/cache
 
 [Install]

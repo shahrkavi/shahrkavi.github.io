@@ -10,6 +10,41 @@ The application is served across three subdomains from a single server:
 
 Nginx routes by `server_name` and systemd keeps the FastAPI service running.
 
+## Quick setup: bootstrap script
+
+On a fresh Ubuntu 22.04/24.04 server, `deploy/bootstrap.sh` automates steps
+1–5 and 7 below (packages, swap, application user, venv, GEHistoricalImagery
+binary, systemd service, Nginx site):
+
+```bash
+sudo git clone https://github.com/shahrkavi/shahrkavi.github.io.git /opt/shahrkavi
+sudo bash /opt/shahrkavi/deploy/bootstrap.sh
+```
+
+The script is idempotent — safe to re-run at any time. When it finishes,
+continue with step 6 (DNS) and step 8 (HTTPS).
+
+## Oracle Cloud Always Free notes
+
+The setup above is validated for an Always Free `VM.Standard.E2.1.Micro`
+instance (1 OCPU / 1 GB RAM, Ubuntu 22.04/24.04):
+
+- **Open the firewall in OCI.** Add ingress rules for TCP 22/80/443
+  (source `0.0.0.0/0`) to the VCN security list / NSG attached to the
+  instance. The Ubuntu OS firewall is inactive by default; if you enabled
+  ufw, allow the same ports there.
+- **Swap is not optional on 1 GB.** The bootstrap script adds a 2 GB swap
+  file and sets `vm.swappiness=10`. Raster/GDAL jobs can exceed RAM and
+  rely on it.
+- **Memory guardrail.** `deploy/shahrkavi.service` caps the app at 850 MB
+  RAM so an oversized job fails instead of taking the server down. Raise the
+  cap on larger instances.
+- **Traffic database on the second instance.** Always Free includes a second
+  micro instance; run the PostGIS traffic database there (1 GB is too tight
+  for app + database). See [`deploy/traffic-README.md`](traffic-README.md).
+- **Updates** stay cheap: `git pull` + restart (see below). Cache and
+  downloads are runtime data and regenerate, so the instance is rebuildable.
+
 ## Bing Maps key
 
 The frontend basemap selector uses Bing tile endpoints. Create a Bing Maps
