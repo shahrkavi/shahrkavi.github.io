@@ -86,8 +86,19 @@ chown -R "$APP_USER:$APP_GROUP" "$APP_DIR"
 chmod 751 "$APP_DIR"
 
 step "4/9 Python virtualenv and dependencies"
-if [ ! -x "$APP_DIR/venv/bin/pip" ]; then
-    sudo -u "$APP_USER" python3 -m venv "$APP_DIR/venv"
+# Pick the newest available Python: requirements need >= 3.11 (meteostat 2.x)
+# and Ubuntu 22.04 ships 3.10 - install python3.12 from deadsnakes there.
+PYTHON_BIN="python3"
+for v in python3.13 python3.12 python3.11; do
+    if command -v "$v" >/dev/null 2>&1; then
+        PYTHON_BIN="$v"
+        break
+    fi
+done
+echo "using: $($PYTHON_BIN --version 2>&1)"
+if [ ! -x "$APP_DIR/venv/bin/pip" ] || ! "$APP_DIR/venv/bin/python" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
+    rm -rf "$APP_DIR/venv"
+    sudo -u "$APP_USER" "$PYTHON_BIN" -m venv "$APP_DIR/venv"
 fi
 sudo -u "$APP_USER" "$APP_DIR/venv/bin/pip" install --upgrade pip
 sudo -u "$APP_USER" "$APP_DIR/venv/bin/pip" install -r "$APP_DIR/fastapi/requirements.txt"
