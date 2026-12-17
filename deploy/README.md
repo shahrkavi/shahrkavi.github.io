@@ -166,9 +166,14 @@ sudo certbot --nginx -d shahrkavi.ir -d www.shahrkavi.ir -d data.shahrkavi.ir -d
 ```bash
 sudo -u shahrkavi git -C /opt/shahrkavi pull --ff-only
 sudo -u shahrkavi /opt/shahrkavi/venv/bin/pip install -r /opt/shahrkavi/fastapi/requirements.txt
+sudo cp /opt/shahrkavi/deploy/shahrkavi.service /etc/systemd/system/shahrkavi.service
+sudo systemctl daemon-reload
 sudo systemctl restart shahrkavi
 curl http://127.0.0.1:8000/healthz
 ```
+
+The `shahrkavi.service` re-copy is required when the unit file changed:
+systemd runs the installed copy in `/etc/systemd/system/`, not the repo copy.
 
 The `fastapi/cache/` and `fastapi/downloads/` directories are runtime data and
 should not be removed during updates. Downloadable files are automatically
