@@ -66,6 +66,9 @@ if [ ! -d "$APP_DIR/.git" ] && [ ! -f "$APP_DIR/fastapi/requirements.txt" ]; the
     git clone "$REPO_URL" "$APP_DIR"
 fi
 chown -R "$APP_USER:$APP_GROUP" "$APP_DIR"
+# adduser creates the home as 750; nginx (www-data) must be able to traverse
+# /opt/shahrkavi to serve front-page/ directly.
+chmod 751 "$APP_DIR"
 
 step "4/9 Python virtualenv and dependencies"
 if [ ! -x "$APP_DIR/venv/bin/pip" ]; then
@@ -109,8 +112,15 @@ step "8/9 systemd service"
 cp "$APP_DIR/deploy/shahrkavi.service" /etc/systemd/system/shahrkavi.service
 systemctl daemon-reload
 systemctl enable --now shahrkavi
-sleep 2
-if curl -fsS http://127.0.0.1:8000/healthz >/dev/null; then
+ok=0
+for _ in $(seq 1 20); do
+    if curl -fsS http://127.0.0.1:8000/healthz >/dev/null 2>&1; then
+        ok=1
+        break
+    fi
+    sleep 3
+done
+if [ "$ok" = 1 ]; then
     echo "healthz: OK"
 else
     echo "healthz: FAILED - check: journalctl -u shahrkavi -n 50" >&2
