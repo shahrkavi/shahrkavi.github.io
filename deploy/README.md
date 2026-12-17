@@ -161,6 +161,18 @@ sudo apt install -y certbot python3-certbot-nginx
 sudo certbot --nginx -d shahrkavi.ir -d www.shahrkavi.ir -d data.shahrkavi.ir -d doc.shahrkavi.ir
 ```
 
+**Behind a CDN:** if you add an HTTP→HTTPS redirect, it must not swallow the
+ACME challenge path. Keep `/.well-known/acme-challenge/` reachable on port 80
+(location blocks, not a server-level `return 301`), otherwise
+`certbot renew` silently fails at expiry time. Verify with
+`certbot renew --dry-run` after every nginx change. When migrating the origin
+to a new server, copy `/etc/letsencrypt/{live,archive,renewal}/<domain>` for a
+zero-gap switch, then run `certbot renew --dry-run` on the new host and delete
+stale lineages left over from other sites (`certbot delete --cert-name ...`).
+If a CDN shows 504s for some client networks but not others right after an
+origin change, purge the CDN cache / toggle the proxy — it is stale per-POP
+edge state, not the server.
+
 ## Updating the application
 
 ```bash
