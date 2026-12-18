@@ -52,7 +52,7 @@ GEH_ENV_OVERRIDES = {
 }
 
 # CLI runtime limits
-AVAILABILITY_TIMEOUT = 4 * 60           # seconds (bounded: a stuck query must not hold the shared GEH cache)
+AVAILABILITY_TIMEOUT = 6 * 60           # seconds (bounded: a stuck query must not hold the shared GEH cache)
 DOWNLOAD_TIMEOUT = 60 * 60              # seconds
 MAX_TILES_AVAILABILITY = 60_000
 MAX_TILES_DOWNLOAD = 120_000
@@ -383,7 +383,9 @@ def _availability(bounds: dict, zoom: int, provider: str) -> List[dict]:
         return [], debug_info
     except subprocess.TimeoutExpired:
         debug_info["error"] = "timeout"
-        return [], debug_info
+        raise RuntimeError(
+            "جست‌وجوی تصاویر تاریخی بیش از حد طول کشید و متوقف شد؛ محدوده را کوچک‌تر کنید یا کمی بعد دوباره تلاش کنید."
+        )
     finally:
         if out_file.exists():
             try:
