@@ -12,6 +12,7 @@ import io
 import json
 import os
 import tempfile
+import threading
 import time
 import zipfile
 from datetime import datetime
@@ -27,18 +28,45 @@ from shapely.geometry import shape
 
 router = APIRouter()
 
-# overpass-api.de is the fastest/most reliable mirror and is used as the
-# primary endpoint; the rest (including the project's own instance) are
-# queried in parallel as fallbacks when the primary fails.
-OVERPASS_URLS = [
+# Public Overpass mirrors. The first entry is the primary and is queried
+# alone first; the rest are queried in parallel as fallbacks.
+#
+# Verified 2026-12 with queries over Iran:
+# - ovp.dresel.systems/api-as serves the Geofabrik ASIA extract (covers
+#   Iran): free, no key, ~1s answers, 4 parallel queries per IP and asks for
+#   an identifying User-Agent (sent below). Regional siblings (api/ = Europe,
+#   api-na/ ...) cover other continents.
+# - overpass.nextgis.com: global, free (an API key is requested by their
+#   policy but not enforced), no request limits.
+# - overpass.private.coffee (formerly overpass.kumi.systems) is the largest
+#   free global instance - no rate limit, but periodically overloaded.
+# - overpass-api.de usage policy discourages website traffic and it answers
+#   us with 502 "server load" pages - kept only as a last resort.
+# - overpass.osm.ch is Switzerland-only: it answers "0 elements" for any
+#   other country and poisons empty-result handling. Do NOT add it back.
+# The whole list can be overridden with the OVERPASS_URLS env var
+# (comma-separated) without a redeploy.
+OVERPASS_URLS = [u.strip() for u in os.environ.get("OVERPASS_URLS", "").split(",") if u.strip()] or [
+    "https://ovp.dresel.systems/api-as/interpreter",
+    "https://overpass.nextgis.com/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
     "https://overpass-api.de/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter",
-    "https://overpass.osm.ch/api/interpreter",
 ]
-OVERPASS_PROJECT_URL = "https://overpass.shahrkavi.ir/api/interpreter"
+# Optional self-hosted project instance, e.g.
+# OVERPASS_PROJECT_URL=https://overpass.shahrkavi.ir/api/interpreter
+# (empty = not used).
+OVERPASS_PROJECT_URL = os.environ.get("OVERPASS_PROJECT_URL", "").strip()
 TAGINFO_VALUES_URL = "https://taginfo.openstreetmap.org/api/4/key/values"
 
 OVERPASS_PRIMARY_URL = OVERPASS_URLS[0]
+
+# Successful (non-empty) query results are cached briefly so UI retries and
+# repeated exports are instant and spare the public mirrors. Empty results
+# are never cached - they may be artifacts of an overloaded mirror.
+OVERPASS_CACHE_TTL = 15 * 60
+OVERPASS_CACHE_MAX = 8
+_overpass_cache: Dict[str, tuple[float, dict]] = {}
+_overpass_cache_lock = threading.Lock()
 
 # Runtime budget advertised to the Overpass API inside the query itself.
 OVERPASS_TIMEOUT = 180
@@ -174,39 +202,56 @@ def _is_retryable_overpass_http(exc: requests.exceptions.HTTPError) -> bool:
     return status in (0, 429, 500, 502, 503, 504)
 
 
-def _overpass_post(query: str) -> dict:
-    """POST an Overpass query and return the first valid (non-empty) result.
+def _overpass_cache_get(query: str) -> Optional[dict]:
+    with _overpass_cache_lock:
+        entry = _overpass_cache.get(query)
+        if entry is None:
+            return None
+        fetched_at, data = entry
+        if time.time() - fetched_at > OVERPASS_CACHE_TTL:
+            _overpass_cache.pop(query, None)
+            return None
+        return data
 
-    The primary public endpoint is queried first with a short budget - most
-    queries finish there in a couple of seconds. If it fails (slow, rate
-    limited or offline), all remaining endpoints are queried in parallel and
-    the first valid result wins, so one slow or broken mirror can no longer
-    stall the whole search.
 
-    Overpass mirrors can return HTTP 200 with a `remark` (runtime error) or
-    with an empty `elements` list while the query actually has matches. Such
-    responses are treated as unreliable: an empty result is only accepted as a
-    last resort once every endpoint also returned empty.
+def _overpass_cache_put(query: str, data: dict) -> None:
+    with _overpass_cache_lock:
+        _overpass_cache[query] = (time.time(), data)
+        while len(_overpass_cache) > OVERPASS_CACHE_MAX:
+            _overpass_cache.pop(next(iter(_overpass_cache)), None)
+
+
+def _overpass_attempt(query: str) -> tuple:
+    """One primary + parallel-fallback wave. Returns (data, weak, had_failure).
+
+    data is the first non-empty result (or None), weak is an empty but valid
+    result when nothing better was found, had_failure says at least one
+    endpoint errored (so a weak/empty result cannot be fully trusted).
     """
-    last_exc: Optional[Exception] = None
     weak_result: Optional[dict] = None
+    had_failure = False
 
     # Primary endpoint first - fast path for the common case.
     try:
         data = _query_overpass(OVERPASS_PRIMARY_URL, query, OVERPASS_PRIMARY_TIMEOUT)
         if data.get("elements"):
-            return data
+            return data, None, False
         weak_result = data
     except requests.exceptions.HTTPError as exc:
         if not _is_retryable_overpass_http(exc):
             raise
-        last_exc = exc
-    except Exception as exc:
-        last_exc = exc
+        had_failure = True
+    except Exception:
+        had_failure = True
 
     # Fallback wave - all remaining endpoints in parallel, first valid wins.
-    fallbacks = [url for url in OVERPASS_URLS + [OVERPASS_PROJECT_URL]
+    fallbacks = [url for url in OVERPASS_URLS
                  if url != OVERPASS_PRIMARY_URL]
+    if OVERPASS_PROJECT_URL and OVERPASS_PROJECT_URL != OVERPASS_PRIMARY_URL:
+        fallbacks.append(OVERPASS_PROJECT_URL)
+    if not fallbacks:
+        return None, weak_result, had_failure
+
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(fallbacks))
     futures = [
         executor.submit(_query_overpass, url, query, OVERPASS_FALLBACK_TIMEOUT)
@@ -219,24 +264,62 @@ def _overpass_post(query: str) -> dict:
             except requests.exceptions.HTTPError as exc:
                 if not _is_retryable_overpass_http(exc):
                     raise
-                last_exc = exc
+                had_failure = True
                 continue
-            except Exception as exc:
-                last_exc = exc
+            except Exception:
+                had_failure = True
                 continue
             if data.get("elements"):
-                return data
+                return data, None, had_failure
             if weak_result is None:
                 weak_result = data
     finally:
         # Don't wait for still-running mirrors once a result is found.
         executor.shutdown(wait=False)
 
+    return None, weak_result, had_failure
+
+
+def _overpass_post(query: str) -> dict:
+    """POST an Overpass query and return the first valid (non-empty) result.
+
+    The primary public endpoint is queried first with a short budget - most
+    queries finish there in a couple of seconds. If it fails (slow, rate
+    limited or offline), all remaining endpoints are queried in parallel and
+    the first valid result wins, so one slow or broken mirror can no longer
+    stall the whole search.
+
+    Overpass mirrors can return HTTP 200 with a `remark` (runtime error) or
+    with an empty `elements` list while the query actually has matches. Such
+    responses are treated as unreliable: a clean empty from a healthy endpoint
+    is trusted, but an empty that coincided with endpoint failures is re-checked
+    once (2s later) before it is trusted - that combination usually means
+    throttling, not real absence of data.
+
+    Non-empty results are cached briefly (see OVERPASS_CACHE_TTL).
+    """
+    cached = _overpass_cache_get(query)
+    if cached is not None:
+        return cached
+
+    weak_result: Optional[dict] = None
+    for attempt in range(2):
+        data, weak, had_failure = _overpass_attempt(query)
+        if data is not None:
+            _overpass_cache_put(query, data)
+            return data
+        if weak is not None and not had_failure:
+            return weak
+        if weak is not None:
+            weak_result = weak
+        if attempt == 0:
+            time.sleep(2)
+
     if weak_result is not None:
         return weak_result
     raise RuntimeError(
         "همه سرورهای Overpass در دسترس نیستند؛ چند لحظه بعد دوباره تلاش کنید."
-    ) from last_exc
+    )
 
 
 def _parse_filters(filters_json: Optional[str]) -> List[dict]:
