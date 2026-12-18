@@ -110,19 +110,17 @@ sudo -u "$APP_USER" mkdir -p \
     "$APP_DIR/fastapi/bin/cache"
 
 step "6/9 GEHistoricalImagery v${GEH_VERSION} (linux-${GEH_ARCH})"
-if [ -x "$APP_DIR/fastapi/bin/GEHistoricalImagery" ]; then
+if [ -x "$APP_DIR/fastapi/bin/GEHistoricalImagery" ] && [ -f "$APP_DIR/fastapi/bin/gdal_wrap.so" ]; then
     echo "already installed: $APP_DIR/fastapi/bin/GEHistoricalImagery"
 else
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
     curl -fL "$GEH_URL" -o "$tmp/geh.tar.gz"
-    tar -xzf "$tmp/geh.tar.gz" -C "$tmp"
-    geh_bin="$(find "$tmp" -maxdepth 3 -type f -name 'GEHistoricalImagery' | head -n 1)"
-    if [ -z "$geh_bin" ]; then
-        echo "GEHistoricalImagery binary not found inside the archive" >&2
-        exit 1
-    fi
-    install -m 755 -o "$APP_USER" -g "$APP_GROUP" "$geh_bin" "$APP_DIR/fastapi/bin/GEHistoricalImagery"
+    # Extract the WHOLE tarball: the binary needs its native libraries
+    # (gdal_wrap.so etc.) next to it, exactly like the Dockerfile does.
+    tar -xzf "$tmp/geh.tar.gz" -C "$APP_DIR/fastapi/bin"
+    chmod 755 "$APP_DIR/fastapi/bin/GEHistoricalImagery"
+    chown -R "$APP_USER:$APP_GROUP" "$APP_DIR/fastapi/bin"
     rm -rf "$tmp"
     trap - EXIT
 fi
