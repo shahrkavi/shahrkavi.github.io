@@ -52,7 +52,7 @@ GEH_ENV_OVERRIDES = {
 }
 
 # CLI runtime limits
-AVAILABILITY_TIMEOUT = 15 * 60          # seconds
+AVAILABILITY_TIMEOUT = 4 * 60           # seconds (bounded: a stuck query must not hold the shared GEH cache)
 DOWNLOAD_TIMEOUT = 60 * 60              # seconds
 MAX_TILES_AVAILABILITY = 60_000
 MAX_TILES_DOWNLOAD = 120_000
@@ -277,13 +277,22 @@ def _run_cli_stdout(args: List[str], timeout: int) -> tuple:
             "ابزار GEHistoricalImagery روی سرور نصب نیست. فایل اجرایی را در fastapi/bin قرار دهید."
         )
 
-    result = _run_with_geh_env(
-        command,
-        cwd=str(BIN_DIR if BIN_DIR.is_dir() else Path.cwd()),
-        capture_output=True,
-        stdin=subprocess.DEVNULL,
-        timeout=timeout,
-    )
+    # One CLI run at a time: parallel runs fight over the shared GEH cache
+    # and a stuck one would otherwise wedge every request behind it.
+    if not GEH_RUN_LOCK.acquire(timeout=420):
+        raise RuntimeError(
+            "اجرای دیگری از GEHistoricalImagery در حال انجام است؛ کمی بعد دوباره تلاش کنید."
+        )
+    try:
+        result = _run_with_geh_env(
+            command,
+            cwd=str(BIN_DIR if BIN_DIR.is_dir() else Path.cwd()),
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+    finally:
+        GEH_RUN_LOCK.release()
 
     stdout_text = result.stdout.decode("utf-8", errors="replace")
     stderr_text = result.stderr.decode("utf-8", errors="replace")
@@ -342,13 +351,20 @@ def _availability(bounds: dict, zoom: int, provider: str) -> List[dict]:
             cmd = ["cmd", "/c", str(binary), *args]
         else:
             cmd = [str(binary), *args]
-        result = _run_with_geh_env(
-            cmd,
-            cwd=str(BIN_DIR if BIN_DIR.is_dir() else Path.cwd()),
-            capture_output=True,
-            stdin=subprocess.DEVNULL,
-            timeout=AVAILABILITY_TIMEOUT,
-        )
+        if not GEH_RUN_LOCK.acquire(timeout=420):
+            raise RuntimeError(
+                "اجرای دیگری از GEHistoricalImagery در حال انجام است؛ کمی بعد دوباره تلاش کنید."
+            )
+        try:
+            result = _run_with_geh_env(
+                cmd,
+                cwd=str(BIN_DIR if BIN_DIR.is_dir() else Path.cwd()),
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                timeout=AVAILABILITY_TIMEOUT,
+            )
+        finally:
+            GEH_RUN_LOCK.release()
         debug_info["returncode"] = result.returncode
         if result.stderr:
             debug_info["stderr_preview"] = result.stderr.decode("utf-8", errors="replace")[-500:]
