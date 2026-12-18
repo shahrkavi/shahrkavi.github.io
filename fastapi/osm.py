@@ -234,7 +234,9 @@ def _overpass_post(query: str) -> dict:
 
     if weak_result is not None:
         return weak_result
-    raise last_exc or RuntimeError("همه سرورهای Overpass در دسترس نیستند")
+    raise RuntimeError(
+        "همه سرورهای Overpass در دسترس نیستند؛ چند لحظه بعد دوباره تلاش کنید."
+    ) from last_exc
 
 
 def _parse_filters(filters_json: Optional[str]) -> List[dict]:
