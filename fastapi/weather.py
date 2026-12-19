@@ -23,6 +23,12 @@ import requests
 # Configure Meteostat's cache / station database *before* importing it, so the
 # config service reads these paths at import time.
 _CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache", "meteostat")
+# Meteostat writes its cache and stations database into MS_CACHE_DIR but does
+# not create the directory itself - without it every request fails with ENOENT.
+try:
+    os.makedirs(_CACHE_DIR, exist_ok=True)
+except OSError as exc:
+    print(f"meteostat cache dir not creatable ({_CACHE_DIR}): {exc}")
 os.environ.setdefault("MS_CACHE_DIR", _CACHE_DIR)
 os.environ.setdefault("MS_STATIONS_DB_FILE", os.path.join(_CACHE_DIR, "stations.db"))
 os.environ.setdefault("MS_CACHE_TTL", "2592000")
