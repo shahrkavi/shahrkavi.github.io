@@ -6,6 +6,10 @@
 const ProcessModule = (() => {
     let currentProcessType = 'crop';
     let availableBands = [];
+    // Crop output: bands checked by the user for per-band cropping + ZIP.
+    // Selection is kept per dataset so re-renders do not lose user choices.
+    let cropBandSelection = new Set();
+    let cropBandDataset = null;
 
     function init() {
         // Listen for tab changes
@@ -149,6 +153,7 @@ const ProcessModule = (() => {
             showImageProcessMode();
             updateSelectedSceneDisplay();
             populateProcessScenes();
+            populateBandsForDataset();
             updateCropRegionSummary();
             return;
         }
@@ -195,7 +200,7 @@ const ProcessModule = (() => {
 
     function showTrafficExportMode() {
         const ids = ['processSceneInfo', 'processInputScenes', 'processTypeSection',
-                     'cropSettings', 'bandSettings', 'customBandSettings', 'processRunSection',
+                     'cropSettings', 'cropBandSettings', 'bandSettings', 'customBandSettings', 'processRunSection',
                      'osmExportSection', 'ovtExportSection', 'earthquakeExportSection',
                      'gehExportSection', 'heightPointsSettings'];
         ids.forEach(id => {
@@ -262,7 +267,7 @@ function runTrafficExport() {
 
     function showWeatherMode() {
         const ids = ['processSceneInfo', 'processInputScenes', 'processTypeSection',
-                     'cropSettings', 'bandSettings', 'customBandSettings', 'processRunSection',
+                     'cropSettings', 'cropBandSettings', 'bandSettings', 'customBandSettings', 'processRunSection',
                      'osmExportSection', 'trafficExportSection'];
         ids.forEach(id => {
             const el = document.getElementById(id);
@@ -287,7 +292,7 @@ function runTrafficExport() {
     }
 
     function showEarthquakeExportMode() {
-        const ids = ['processSceneInfo', 'processInputScenes', 'processTypeSection', 'cropSettings', 'bandSettings', 'customBandSettings', 'processRunSection', 'osmExportSection', 'trafficExportSection', 'ovtExportSection', 'heightPointsSettings', 'gehExportSection'];
+        const ids = ['processSceneInfo', 'processInputScenes', 'processTypeSection', 'cropSettings', 'cropBandSettings', 'bandSettings', 'customBandSettings', 'processRunSection', 'osmExportSection', 'trafficExportSection', 'ovtExportSection', 'heightPointsSettings', 'gehExportSection'];
         ids.forEach(id => { const el = document.getElementById(id); if (el) el.style.display = 'none'; });
         const section = document.getElementById('earthquakeExportSection');
         if (section) section.style.display = 'block';
@@ -322,7 +327,7 @@ function runTrafficExport() {
 
     function showImageProcessMode() {
         const ids = ['processSceneInfo', 'processInputScenes', 'processTypeSection',
-                     'cropSettings', 'bandSettings', 'customBandSettings', 'processRunSection'];
+                     'cropSettings', 'cropBandSettings', 'bandSettings', 'customBandSettings', 'processRunSection'];
         ids.forEach(id => {
             const el = document.getElementById(id);
             if (el) el.style.display = '';
@@ -338,7 +343,7 @@ function runTrafficExport() {
 
     function showOsmExportMode() {
         const ids = ['processSceneInfo', 'processInputScenes', 'processTypeSection',
-                     'cropSettings', 'bandSettings', 'customBandSettings', 'processRunSection'];
+                     'cropSettings', 'cropBandSettings', 'bandSettings', 'customBandSettings', 'processRunSection'];
         ids.forEach(id => {
             const el = document.getElementById(id);
             if (el) el.style.display = 'none';
@@ -382,7 +387,7 @@ function runTrafficExport() {
 
     function showOvtExportMode() {
         const ids = ['processSceneInfo', 'processInputScenes', 'processTypeSection',
-                     'cropSettings', 'bandSettings', 'customBandSettings', 'processRunSection',
+                     'cropSettings', 'cropBandSettings', 'bandSettings', 'customBandSettings', 'processRunSection',
                      'osmExportSection', 'trafficExportSection', 'heightPointsSettings', 'gehExportSection', 'earthquakeExportSection'];
         ids.forEach(id => {
             const el = document.getElementById(id);
@@ -402,7 +407,7 @@ function runTrafficExport() {
 
     function showGehExportMode() {
         const ids = ['processSceneInfo', 'processInputScenes', 'processTypeSection',
-                     'cropSettings', 'bandSettings', 'customBandSettings', 'processRunSection',
+                     'cropSettings', 'cropBandSettings', 'bandSettings', 'customBandSettings', 'processRunSection',
                      'osmExportSection', 'trafficExportSection', 'ovtExportSection', 'earthquakeExportSection', 'heightPointsSettings'];
         ids.forEach(id => {
             const el = document.getElementById(id);
@@ -652,6 +657,15 @@ function runTrafficExport() {
 
         availableBands = bands;
 
+        // Crop band selection: default to the first three bands (blue/green/red
+        // for optical sensors) but keep the user's choices for the same dataset.
+        if (cropBandDataset !== dataset) {
+            cropBandDataset = dataset;
+            cropBandSelection = new Set(bands.slice(0, 3));
+        }
+        cropBandSelection = new Set([...cropBandSelection].filter(b => bands.includes(b)));
+        renderCropBandList();
+
         // Populate band list for band-based operations
         const bandList = document.getElementById('processBandList');
         if (bandList) {
@@ -684,6 +698,41 @@ function runTrafficExport() {
         if (bSelect && bands.includes('blue')) bSelect.value = 'blue';
     }
 
+    /** Render the interactive crop band checklist (crop: بدون شاخص). */
+    function renderCropBandList() {
+        const bandList = document.getElementById('cropBandList');
+        if (!bandList) return;
+        const labels = DatasetsModule.BAND_LABELS;
+
+        if (availableBands.length === 0) {
+            bandList.innerHTML = '<div class="text-muted small">برای این دیتاست باندی تعریف نشده است</div>';
+            return;
+        }
+
+        bandList.innerHTML = availableBands.map(band => `
+            <div class="form-check">
+                <input class="form-check-input" type="checkbox" value="${band}" id="crop-band-${band}" ${cropBandSelection.has(band) ? 'checked' : ''}>
+                <label class="form-check-label small" for="crop-band-${band}">${labels[band] || band}</label>
+            </div>
+        `).join('');
+
+        bandList.querySelectorAll('input[type="checkbox"]').forEach(input => {
+            input.addEventListener('change', () => {
+                if (input.checked) {
+                    cropBandSelection.add(input.value);
+                } else {
+                    cropBandSelection.delete(input.value);
+                }
+                hideProcessResult();
+            });
+        });
+    }
+
+    /** Selected crop bands in dataset band order. */
+    function selectedCropBands() {
+        return availableBands.filter(band => cropBandSelection.has(band));
+    }
+
     function onProcessTypeChange(e) {
         currentProcessType = e.target.value;
 
@@ -700,11 +749,13 @@ function runTrafficExport() {
      */
     function updateSectionVisibility() {
         const cropSettings = document.getElementById('cropSettings');
+        const cropBandSettings = document.getElementById('cropBandSettings');
         const bandSettings = document.getElementById('bandSettings');
         const customBandSettings = document.getElementById('customBandSettings');
         const heightPointsSettings = document.getElementById('heightPointsSettings');
 
         // Hide optional settings first
+        if (cropBandSettings) cropBandSettings.style.display = 'none';
         if (bandSettings) bandSettings.style.display = 'none';
         if (customBandSettings) customBandSettings.style.display = 'none';
         if (heightPointsSettings) heightPointsSettings.style.display = 'none';
@@ -720,9 +771,12 @@ function runTrafficExport() {
         if (cropSettings) cropSettings.style.display = 'block';
 
         // Show settings relevant to the selected operation
-        if (currentProcessType === 'custom_band') {
+        if (currentProcessType === 'crop') {
+            // بدون شاخص: user picks the bands to crop into separate files
+            if (cropBandSettings) cropBandSettings.style.display = 'block';
+        } else if (currentProcessType === 'custom_band') {
             if (customBandSettings) customBandSettings.style.display = 'block';
-        } else if (currentProcessType !== 'crop' && !isDemMode()) {
+        } else if (!isDemMode()) {
             // NDVI, NDWI, EVI, truecolor, falsecolor use band settings
             if (bandSettings) bandSettings.style.display = 'block';
         }
@@ -786,6 +840,12 @@ function runTrafficExport() {
                 showToast('تعداد نقاط باید عددی بین ۱ تا ۵۰۰۰ باشد', 'warning');
                 return;
             }
+        }
+
+        // Crop needs at least one selected band for the per-band ZIP output
+        if (currentProcessType === 'crop' && selectedCropBands().length === 0) {
+            showToast('حداقل یک باند را برای برش انتخاب کنید', 'warning');
+            return;
         }
 
         // Build request based on process type
@@ -907,8 +967,9 @@ function runTrafficExport() {
             baseRequest.sampling_method = document.getElementById('hpSamplingMethod')?.value || 'random';
             baseRequest.output_format = document.getElementById('hpOutputFormat')?.value || 'geojson';
         } else if (currentProcessType === 'crop') {
-            // Just crop, no specific band requirement
-            baseRequest.bands = availableBands.length > 0 ? availableBands.slice(0, 3) : ['red', 'green', 'blue'];
+            // User-selected bands: each is cropped to its own GeoTIFF and all
+            // files are bundled into one ZIP for download
+            baseRequest.bands = selectedCropBands();
         }
 
         return baseRequest;

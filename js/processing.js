@@ -146,7 +146,12 @@ function showJob(job) {
                 btnDownload.href = apiUrl(job.download_url);
                 btnDownload.classList.remove('disabled');
                 btnDownload.setAttribute('aria-disabled', 'false');
-                 btnDownload.innerHTML = (isOverture || isGhs || isGeh || isTraffic) ? '<i class="bi bi-download"></i> دانلود فایل' : '<i class="bi bi-download"></i> دانلود تصویر پردازش‌شده';
+                const isZipOutput = /\.zip(\?|$)/i.test(job.download_url);
+                btnDownload.innerHTML = (isOverture || isGhs || isGeh || isTraffic)
+                    ? '<i class="bi bi-download"></i> دانلود فایل'
+                    : (isZipOutput
+                        ? '<i class="bi bi-download"></i> دانلود فایل‌های باند (ZIP)'
+                        : '<i class="bi bi-download"></i> دانلود تصویر پردازش‌شده');
             } else {
                 btnDownload.classList.add('disabled');
                 btnDownload.setAttribute('aria-disabled', 'true');

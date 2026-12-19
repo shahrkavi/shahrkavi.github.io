@@ -1931,6 +1931,107 @@ async def sample_dem_height_points(
     return out_path
 
 
+# === Per-band crop output (crop: بدون شاخص) ===
+
+# Preferred band order for the RGB preview quicklook
+PREVIEW_BAND_ORDER = ["red", "green", "blue"]
+
+
+def intersect_window(window, src_width: int, src_height: int):
+    """Intersect a pixel window with the raster extent.
+
+    Returns None when the window falls outside the raster. Rasterio raises
+    WindowError on an empty intersection instead of returning an empty window.
+    """
+    try:
+        return window.intersection(
+            rasterio.windows.Window(0, 0, src_width, src_height)
+        )
+    except rasterio.errors.WindowError:
+        return None
+
+
+def crop_band_to_file(src_path: Path, bounds: Optional[Dict[str, float]], out_path: Path) -> Path:
+    """Crop a single band raster to the (optional) WGS84 region and write a GeoTIFF.
+
+    The band keeps its native resolution, CRS and pixel values; only the pixel
+    window covering the requested region is cut out.
+    """
+    with rasterio.open(src_path) as src:
+        if bounds:
+            if not src.crs:
+                raise ValueError("Raster CRS is missing; crop bounds cannot be transformed")
+
+            projected_bounds = transform_bounds(
+                "EPSG:4326",
+                src.crs,
+                bounds['west'], bounds['south'],
+                bounds['east'], bounds['north'],
+                densify_pts=21,
+            )
+            window = from_bounds(*projected_bounds, transform=src.transform)
+            window = window.round_offsets().round_lengths()
+            window = intersect_window(window, src.width, src.height)
+            if window is None or window.width <= 0 or window.height <= 0:
+                raise ValueError("The crop region does not overlap the selected scene")
+            data = src.read(1, window=window)
+            out_transform = src.window_transform(window)
+        else:
+            data = src.read(1)
+            out_transform = src.transform
+
+        profile = src.profile.copy()
+        profile.update(
+            height=data.shape[0],
+            width=data.shape[1],
+            transform=out_transform,
+            count=1,
+        )
+
+    with rasterio.open(out_path, "w", **profile) as dst:
+        dst.write(data, 1)
+    return out_path
+
+
+def crop_bands_to_zip(band_paths: Dict[str, Path], bounds: Optional[Dict[str, float]],
+                      scene_id: str, output_dir: Path) -> Tuple[Path, Path]:
+    """Crop every requested band to its own GeoTIFF and bundle them into one ZIP.
+
+    Returns (zip_path, preview_tif) where preview_tif is a temporary 1- or
+    3-band stack used to build the quicklook preview.
+    """
+    bands_dir = output_dir / f"{scene_id}_bands"
+    bands_dir.mkdir(parents=True, exist_ok=True)
+
+    cropped: Dict[str, Path] = {}
+    for band_key, src_path in band_paths.items():
+        cropped[band_key] = crop_band_to_file(
+            src_path, bounds, bands_dir / f"{scene_id}_{band_key}.tif"
+        )
+
+    zip_path = output_dir / f"{scene_id}_crop_bands.zip"
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for file_path in cropped.values():
+            zf.write(file_path, file_path.name)
+
+    # Quicklook source: RGB stack when red/green/blue were cropped, otherwise a
+    # single band (generate_preview renders it as grayscale).
+    preview_keys = [k for k in PREVIEW_BAND_ORDER if k in cropped]
+    if len(preview_keys) != 3:
+        preview_keys = list(cropped.keys())[:1]
+
+    preview_tif = output_dir / f"{scene_id}_crop_preview_src.tif"
+    with rasterio.open(cropped[preview_keys[0]]) as first:
+        preview_profile = first.profile.copy()
+    preview_profile.update(count=len(preview_keys))
+    with rasterio.open(preview_tif, "w", **preview_profile) as dst:
+        for index, band_key in enumerate(preview_keys, start=1):
+            with rasterio.open(cropped[band_key]) as src:
+                dst.write(src.read(1), index)
+
+    return zip_path, preview_tif
+
+
 # === Process Endpoint (queue-based) ===
 
 def _update_job(job_id: str, **fields) -> None:
@@ -2029,8 +2130,9 @@ def _run_job(job_id: str, request: ProcessRequest) -> None:
         required_bands = request.bands or DEFAULT_PROCESS_BANDS.get(
             request.process_type, ['red', 'green', 'blue']
         )
-        # Sentinel-1 has only SAR polarizations; limit crop output to VV
-        if family == "sentinel1":
+        # Sentinel-1 has only SAR polarizations; default the output to VV when
+        # the request does not pick bands explicitly.
+        if family == "sentinel1" and not request.bands:
             required_bands = ['vv']
         # DEM has a single elevation band
         if family == "dem":
@@ -2110,9 +2212,19 @@ def _run_job(job_id: str, request: ProcessRequest) -> None:
 
             _update_job(job_id, progress=60, message=f"در حال پردازش ({request.process_type})...")
 
-            # Height points: sample the DEM raster directly instead of
-            # producing an image; output is a GeoJSON FeatureCollection.
-            if request.process_type == 'height_points':
+            preview_source: Optional[Path] = None
+            if request.process_type == 'crop':
+                # Per-band output: every selected band is cropped to its own
+                # GeoTIFF and all files are bundled into one ZIP for download.
+                output_path, preview_source = crop_bands_to_zip(
+                    band_paths=band_paths,
+                    bounds=request.bounds,
+                    scene_id=scene_id,
+                    output_dir=tmpdir_path,
+                )
+            elif request.process_type == 'height_points':
+                # Height points: sample the DEM raster directly instead of
+                # producing an image; output is a GeoJSON FeatureCollection.
                 if not request.bounds:
                     raise ValueError("برای نقاط ارتفاعی، محدوده جغرافیایی تب «منطقه» الزامی است")
                 output_path = asyncio.run(sample_dem_height_points(
@@ -2135,14 +2247,18 @@ def _run_job(job_id: str, request: ProcessRequest) -> None:
                     output_dir=tmpdir_path,
                     calibration=band_calibration,
                 ))
+                preview_source = output_path
 
             # Move final result to downloads dir
             final_dir = DOWNLOADS_DIR
             final_dir.mkdir(parents=True, exist_ok=True)
             is_points_output = request.process_type == 'height_points'
+            is_crop_output = request.process_type == 'crop'
             if is_points_output:
                 extension = {'geojson': 'geojson', 'shp': 'zip',
                              'gpkg': 'gpkg', 'csv': 'csv'}.get(request.output_format, 'geojson')
+            elif is_crop_output:
+                extension = 'zip'
             else:
                 extension = 'tif'
             final_filename = f"{scene_id}_{request.process_type}.{extension}"
@@ -2155,7 +2271,7 @@ def _run_job(job_id: str, request: ProcessRequest) -> None:
 
                 try:
                     preview_url = asyncio.run(generate_preview(
-                        output_path, final_dir, scene_id, request.process_type
+                        preview_source, final_dir, scene_id, request.process_type
                     ))
                 except Exception:
                     pass
@@ -2219,10 +2335,8 @@ async def process_bands(band_paths: Dict[str, Path], process_type: str,
             )
             ref_window = from_bounds(*projected_bounds, transform=ref_src.transform)
             ref_window = ref_window.round_offsets().round_lengths()
-            ref_window = ref_window.intersection(
-                rasterio.windows.Window(0, 0, ref_src.width, ref_src.height)
-            )
-            if ref_window.width <= 0 or ref_window.height <= 0:
+            ref_window = intersect_window(ref_window, ref_src.width, ref_src.height)
+            if ref_window is None or ref_window.width <= 0 or ref_window.height <= 0:
                 raise ValueError("The crop region does not overlap the selected scene")
 
             ref_transform = ref_src.window_transform(ref_window)
@@ -2245,10 +2359,8 @@ async def process_bands(band_paths: Dict[str, Path], process_type: str,
             if projected_bounds is not None:
                 window = from_bounds(*projected_bounds, transform=src.transform)
                 window = window.round_offsets().round_lengths()
-                window = window.intersection(
-                    rasterio.windows.Window(0, 0, src.width, src.height)
-                )
-                if window.width <= 0 or window.height <= 0:
+                window = intersect_window(window, src.width, src.height)
+                if window is None or window.width <= 0 or window.height <= 0:
                     raise ValueError("The crop region does not overlap the selected scene")
                 arr = src.read(1, window=window)
                 out_transform = src.window_transform(window)
@@ -2256,30 +2368,24 @@ async def process_bands(band_paths: Dict[str, Path], process_type: str,
                 arr = src.read(1)
                 out_transform = src.transform
 
-            # Crop-only output keeps the original pixel dtype and values.
-            # Analytical/composite operations use float32 for calculations.
-            if process_type == "crop":
-                data = arr
-            else:
-                scale, offset = (calibration or {}).get(
-                    band_key,
-                    (src.scales[0] if src.scales else 1.0,
-                     src.offsets[0] if src.offsets else 0.0),
-                )
-                data = arr.astype(np.float32) * scale + offset
+            # Analytical/composite operations use calibrated float32 values.
+            scale, offset = (calibration or {}).get(
+                band_key,
+                (src.scales[0] if src.scales else 1.0,
+                 src.offsets[0] if src.offsets else 0.0),
+            )
+            data = arr.astype(np.float32) * scale + offset
 
             # Align to the reference grid if the native resolution differs
             if (ref_shape[0], ref_shape[1]) != data.shape:
-                target_dtype = np.float32 if process_type != "crop" else data.dtype
-                aligned = np.zeros(ref_shape, dtype=target_dtype)
-                resampling = RioResampling.nearest if process_type == "crop" else RioResampling.bilinear
+                aligned = np.zeros(ref_shape, dtype=np.float32)
                 reproject(
                     data, aligned,
                     src_transform=out_transform,
                     src_crs=src.crs,
                     dst_transform=ref_transform,
                     dst_crs=ref_crs,
-                    resampling=resampling,
+                    resampling=RioResampling.bilinear,
                 )
                 data = aligned
 
@@ -2413,11 +2519,10 @@ async def process_bands(band_paths: Dict[str, Path], process_type: str,
         result = np.stack([r, g, b], axis=0)
         profile.update(dtype=rasterio.uint8, count=3)
 
-    else:  # crop
-        # Just crop and stack all bands without rescaling or changing dtype.
-        bands_list = list(band_data.values())
-        result = np.stack(bands_list, axis=0)
-        profile.update(dtype=band_data[next(iter(band_data))].dtype, count=len(bands_list))
+    else:
+        # Per-band crop output is handled by crop_bands_to_zip(); anything else
+        # reaching this point is an unsupported operation.
+        raise ValueError(f"Unsupported process type: {process_type}")
 
     # Write output
     output_path = output_dir / f"{scene_id}_{process_type}.tif"
