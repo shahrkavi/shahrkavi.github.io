@@ -210,6 +210,9 @@ if (isTrafficMode()) {
      * Render the full results panel
      */
     function renderResults() {
+        const eqNotice = document.getElementById('earthquakeNotice');
+        if (eqNotice) eqNotice.style.display = 'none';
+
         if (isOsmMode()) {
             renderOsmResults();
             return;
@@ -915,6 +918,15 @@ tbody.innerHTML = currentResults.map(item => `
         const features = Array.isArray(info.features) ? info.features : [];
         const countEl = document.getElementById('resultsCount');
         if (countEl) countEl.textContent = `${toPersianNum(features.length)} رویداد زمین‌لرزه یافت شد`;
+        const noticeEl = document.getElementById('earthquakeNotice');
+        if (noticeEl) {
+            if (info.notice) {
+                noticeEl.textContent = info.notice;
+                noticeEl.style.display = '';
+            } else {
+                noticeEl.style.display = 'none';
+            }
+        }
         const badge = document.getElementById('resultsBadge');
         if (badge) {
             badge.textContent = toPersianNum(features.length);
@@ -948,7 +960,7 @@ tbody.innerHTML = currentResults.map(item => `
         const tbody = document.getElementById('resultsTableBody');
         if (!tbody) return;
         if (!features.length) {
-            tbody.innerHTML = '<tr class="results-empty"><td colspan="6" class="text-center text-muted py-4"><i class="bi bi-inbox" style="font-size:2rem"></i><p class="mt-2">رویدادی یافت نشد</p><small>فیلترها یا بازه زمانی را بررسی کنید</small></td></tr>';
+            tbody.innerHTML = '<tr class="results-empty"><td colspan="6" class="text-center text-muted py-4"><i class="bi bi-inbox" style="font-size:2rem"></i><p class="mt-2">رویدادی یافت نشد</p><small>ممکن است رویداد کوچک‌تری در این محدوده/بازه وجود داشته باشد که در کاتالوگ USGS ثبت نشده است (کاتالوگ USGS برای ایران عمدتاً بزرگی ۴ و بیشتر را پوشش می‌دهد)</small></td></tr>';
             return;
         }
         tbody.innerHTML = features.map(feature => {

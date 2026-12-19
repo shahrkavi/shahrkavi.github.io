@@ -207,6 +207,11 @@ def earthquake_search(
         "success": True, "type": "earthquake", "count": payload.get("metadata", {}).get("count", len(payload.get("features", []))),
         "features": payload.get("features", []), "query": params,
         "message": f"{len(payload.get('features', []))} زمین‌لرزه از USGS یافت شد",
+        "notice": (
+            "کاتالوگ USGS برای ایران عمدتاً زمین‌لرزه‌های با بزرگی حدود ۴ و بیشتر را ثبت می‌کند؛ "
+            "زمین‌لرزه‌های کوچک‌تر شبکه‌های محلی در این کاتالوگ نیستند. "
+            "تعداد کم رویدادها در یک محدوده کوچک طبیعی است و نشانه خطا نیست."
+        ),
     }
 
 
