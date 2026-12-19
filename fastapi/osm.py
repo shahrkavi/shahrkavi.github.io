@@ -348,6 +348,23 @@ def _parse_filters(filters_json: Optional[str]) -> List[dict]:
     return cleaned
 
 
+GEOM_TYPES = ("point", "polyline", "polygon")
+
+
+def _parse_types(type_param: Optional[str]) -> Optional[set]:
+    """Parse the geometry-type filter.
+
+    Accepts a single type or a comma-separated list (e.g. "point,polygon").
+    Empty/None means no filtering (all geometry types are exported).
+    """
+    if not type_param:
+        return None
+    types = {t.strip().lower() for t in type_param.split(",") if t.strip()}
+    if not types or types - set(GEOM_TYPES):
+        raise HTTPException(status_code=400, detail="نوع هندسه نامعتبر است")
+    return types
+
+
 def _element_geom_type(elem: dict) -> str:
     """Classify an Overpass element into one of point / polyline / polygon."""
     etype = elem.get("type")
@@ -572,7 +589,7 @@ def osm_download(
     west: float = Query(...),
     filters: str = Query(..., description="JSON array of {key, value, any}"),
     limit: int = Query(5000, ge=1, le=20000),
-    type: Optional[str] = Query(None, description="Only download features of this geometry type: point, polyline or polygon"),
+    type: Optional[str] = Query(None, description="Only download features of these geometry types: point, polyline or polygon (comma-separated for several)"),
 ):
     """Download matching OSM features as a GeoJSON file."""
     filters_list = _parse_filters(filters)
@@ -580,11 +597,7 @@ def osm_download(
         raise HTTPException(status_code=400, detail="حداقل یک فیلتر کلید-مقدار الزامی است")
     bbox = _bbox_param(north, south, east, west)
 
-    types = None
-    if type:
-        if type not in ("point", "polyline", "polygon"):
-            raise HTTPException(status_code=400, detail="نوع هندسه نامعتبر است")
-        types = {type}
+    types = _parse_types(type)
 
     try:
         features, _ = _run_overpass(filters_list, bbox, "geom", limit, types=types)
@@ -604,8 +617,8 @@ def osm_download(
         for f in filters_list
     ]
     filename = "_".join(key_parts).replace("/", "_") or "osm"
-    if type:
-        filename += f"_{type}"
+    if types:
+        filename += "_" + "-".join(sorted(types))
     content = json.dumps(fc, ensure_ascii=False, indent=2)
 
     return Response(
@@ -728,7 +741,7 @@ def osm_export(
     west: float = Query(...),
     filters: str = Query(..., description="JSON array of {key, value, any}"),
     limit: int = Query(5000, ge=1, le=20000),
-    type: Optional[str] = Query(None, description="Only export features of this geometry type: point, polyline or polygon"),
+    type: Optional[str] = Query(None, description="Only export features of these geometry types: point, polyline or polygon (comma-separated for several)"),
     format: str = Query("geojson", description="Output format: shp, geojson, kml, gpkg or csv"),
 ):
     """Convert matching OSM features to a vector format for download.
@@ -745,11 +758,7 @@ def osm_export(
         raise HTTPException(status_code=400, detail="حداقل یک فیلتر کلید-مقدار الزامی است")
     bbox = _bbox_param(north, south, east, west)
 
-    types = None
-    if type:
-        if type not in ("point", "polyline", "polygon"):
-            raise HTTPException(status_code=400, detail="نوع هندسه نامعتبر است")
-        types = {type}
+    types = _parse_types(type)
 
     features_by_layer: Dict[str, List[dict]] = {}
     for f in filters_list:
@@ -776,8 +785,8 @@ def osm_export(
     name_parts = [f["key"] + (f"={f['value']}" if f["value"] and not f["any"] else "")
                   for f in filters_list]
     filename = "_".join(name_parts).replace("/", "_") or "osm"
-    if type:
-        filename += f"_{type}"
+    if types:
+        filename += "_" + "-".join(sorted(types))
     filename = filename[:100]
 
     return Response(

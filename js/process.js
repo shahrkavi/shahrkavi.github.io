@@ -547,6 +547,14 @@ function runTrafficExport() {
             return { key: l.key, value: l.value || '', any: !!l.any };
         });
 
+        // Geometry types to include (points / polylines / polygons checkboxes)
+        const types = [];
+        document.querySelectorAll('.osm-export-type-checkbox:checked').forEach(cb => types.push(cb.value));
+        if (types.length === 0) {
+            showToast('حداقل یک نوع هندسه را برای خروجی انتخاب کنید', 'warning');
+            return;
+        }
+
         const format = document.getElementById('osmExportFormat')?.value || 'shp';
         const params = new URLSearchParams({
             north: bounds.north,
@@ -554,6 +562,7 @@ function runTrafficExport() {
             east: bounds.east,
             west: bounds.west,
             filters: JSON.stringify(filters),
+            type: types.join(','),
             format,
             limit: 5000,
         });
