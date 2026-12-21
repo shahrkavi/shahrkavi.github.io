@@ -1,129 +1,75 @@
-# Traffic database on the second Always Free instance
+# Traffic database (remote, on the legacy server)
 
-The traffic dataset (PostGIS) runs on its own VM. A 1 GB instance is too
-tight for the app *and* a database, and Oracle Always Free includes a second
-`VM.Standard.E2.1.Micro` (1 OCPU / 1 GB) — use it here. The app server
-connects to the database over the OCI private network; PostGIS is never
-exposed to the internet.
+The TRAFFIC_COUNTER PostGIS database lives on the **legacy server**
+(`37.148.42.56` / `mail.shahrkavi.ir`, SSH on port 40000) inside its systemd
+PostgreSQL 18 — **port 5433, localhost-only**. The app server (khodemoon)
+reaches it over a persistent **SSH tunnel**; the database is never exposed to
+the internet.
 
-## 1. Instance and firewall
-
-- Ubuntu 22.04/24.04, same VCN and subnet as the app server
-  (private IPs in `10.0.0.0/24`; the app server is `10.0.0.31`).
-- In the VCN security list / NSG, add exactly **one** ingress rule for this
-  instance: TCP `5432`, source `10.0.0.31/32` (the app server's private IP).
-  Do not open 5432 to `0.0.0.0/0`.
-- SSH (22) can stay open for administration.
-
-## 2. PostGIS with low-memory tuning
-
-Install Docker (`apt install -y docker.io`), then run PostGIS with settings
-sized for 1 GB RAM. `docker-compose.traffic.yml` in the repo root is the
-local-development equivalent; this is the server variant.
-
-```yaml
-# /opt/shahrkavi-traffic/docker-compose.yml
-services:
-  traffic-postgis:
-    image: postgis/postgis:16-3.4
-    container_name: shahrkavi-traffic-postgis
-    command:
-      - postgres
-      - -c shared_buffers=64MB
-      - -c work_mem=4MB
-      - -c maintenance_work_mem=32MB
-      - -c effective_cache_size=256MB
-      - -c max_connections=20
-    environment:
-      POSTGRES_DB: shahrkavi
-      POSTGRES_USER: shahrkavi
-      POSTGRES_PASSWORD: CHANGE_ME_strong_password
-    ports:
-      - "10.0.0.42:5432:5432"   # bind to this instance's private IP only
-    volumes:
-      - shahrkavi-traffic-postgres:/var/lib/postgresql/data
-      - ./db/traffic/001_schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U shahrkavi -d shahrkavi"]
-      interval: 5s
-      timeout: 5s
-      retries: 20
-
-volumes:
-  shahrkavi-traffic-postgres:
+```
+[app on khodemoon] --SSH tunnel--> [127.0.0.1:5433 on legacy] --unix--> [PostgreSQL 18 + PostGIS]
+   TRAFFIC_DATABASE_URL                  traffic-db-tunnel.service          database shahrkavi
+   postgresql://shahrkavi_ro:…@          ssh -N -L 127.0.0.1:5433:          schema traffic
+   127.0.0.1:5433/shahrkavi              127.0.0.1:5433 (port 40000)
 ```
 
-Replace `10.0.0.42` with this instance's private IP, set a real password,
-then `docker compose up -d`. The schema from `db/traffic/001_schema.sql` is
-created automatically on first start.
+## Data (schema `traffic`, database `shahrkavi`)
 
-## 3. Import the data
+| Object | Contents |
+|---|---|
+| `traffic.manual_match` | 3,276 counter locations (PostGIS `geometry(Point,4326)`, GiST index) |
+| `traffic.iran_daily_traffic` | ~8.8 M daily records (2016-03 → 2026-09) |
+| `traffic.iran_hourly_traffic` | ~258 M hourly records (2016-03 → 2026-09, ~74 GB) |
+| `traffic.counter_daily_records` | convenience view (not used by the app) |
 
-Copy these files from your machine to the DB instance (e.g. into
-`/opt/shahrkavi-traffic/`):
+Note: the full hourly table is too large to ever host on khodemoon (74 GB vs
+the free-tier disk quota) — that is exactly why the database stays remote.
 
-- `db/traffic/001_schema.sql` (already mounted above)
-- `db/traffic/002_import.sql`
-- `manual_match.csv` (counter locations, ~370 KB)
-- `data/traffic/*.csv` (the converted traffic CSVs, e.g.
-  `iran_daily_traffic_gregorian.csv`)
+## App access (least privilege)
 
-Then import (schema is already applied by the container init, re-running is
-harmless because the script uses `IF NOT EXISTS`):
+- Role `shahrkavi_ro`: `LOGIN`, `USAGE` on schema `traffic`, `SELECT` on all
+  tables — nothing else. Password stored in
+  `/root/.traffic_db_ro_password` (legacy side: `ALTER ROLE shahrkavi_ro …`).
+- `/opt/shahrkavi/fastapi/.env` on khodemoon:
+  `TRAFFIC_DATABASE_URL=postgresql://shahrkavi_ro:PASSWORD@127.0.0.1:5433/shahrkavi`
+- Without `TRAFFIC_DATABASE_URL` the traffic endpoints return 503 and the rest
+  of the application works normally — this database is optional.
+
+## Tunnel (khodemoon)
+
+`/etc/systemd/system/traffic-db-tunnel.service` — runs as user `shahrkavi` with
+key `/opt/shahrkavi/.ssh/traffic_tunnel` (ed25519, authorized for `emad` on the
+legacy server), `Restart=always`, `ServerAliveInterval=30`, so it survives
+reboots and network blips.
 
 ```bash
-docker exec -i shahrkavi-traffic-postgis psql -U shahrkavi -d shahrkavi \
-    < db/traffic/001_schema.sql
-
-# 002_import.sql uses \copy with relative paths - run psql from the
-# directory that contains manual_match.csv and data/traffic/.
-docker exec -i -w /import shahrkavi-traffic-postgis psql -U shahrkavi -d shahrkavi < db/traffic/002_import.sql
+systemctl status traffic-db-tunnel     # health
+ss -tln | grep 5433                    # local listener
+journalctl -u traffic-db-tunnel -e     # connection log
 ```
 
-Note: `\copy` reads files on the *client* side, so with `docker exec` the
-files must be visible inside the container. The simplest reliable approach is
-to run psql from the host against the exposed port instead (psql streams the
-file from the host):
+## Operations
+
+- **Both boxes must boot** for traffic features to work; everything else on the
+  site is independent of this link.
+- Latency khodemoon ↔ legacy ≈ 160 ms: searches are single queries (fine);
+  very large exports stream over the link and take proportionally longer.
+- Restarting the app after `.env` changes: `systemctl restart shahrkavi`.
+
+## Backups (source of truth = legacy server)
+
+Nightly dump on the legacy server (cron):
 
 ```bash
-apt install -y postgresql-client
-psql "postgresql://shahrkavi:PASSWORD@10.0.0.42:5432/shahrkavi" -f db/traffic/001_schema.sql
-psql "postgresql://shahrkavi:PASSWORD@10.0.0.42:5432/shahrkavi" -f db/traffic/002_import.sql
+sudo -u postgres pg_dump -d shahrkavi -n traffic -Fc -f /backups/traffic-$(date +%F).dump
 ```
 
-The bulk import line for the daily traffic table is commented at the bottom
-of `002_import.sql` — uncomment it (and add the hourly equivalent if you
-import `iran_hourly_traffic`) and adjust the CSV path to where you placed the
-files.
+Copy the dumps off-box regularly. Restore with
+`pg_restore -d shahrkavi -n traffic traffic.dump`.
+A monthly sanity check is worthwhile: the app server keeps no copy of this data.
 
-## 4. Point the app server at the database
+## History
 
-On the app server, edit `/opt/shahrkavi/fastapi/.env` and add:
-
-```bash
-TRAFFIC_DATABASE_URL=postgresql://shahrkavi:PASSWORD@10.0.0.42:5432/shahrkavi
-```
-
-Then restart and verify:
-
-```bash
-sudo systemctl restart shahrkavi
-curl http://127.0.0.1:8000/healthz
-```
-
-Without `TRAFFIC_DATABASE_URL` the traffic endpoints return 503 and the rest
-of the application works normally — this database is optional.
-
-## Backups
-
-Take a nightly dump on the DB instance (cron):
-
-```bash
-docker exec shahrkavi-traffic-postgis pg_dump -U shahrkavi -d shahrkavi \
-    -Fc -f /tmp/traffic.dump
-docker cp shahrkavi-traffic-postgis:/tmp/traffic.dump /backups/traffic-$(date +%F).dump
-```
-
-Copy the dumps off-box (e.g. OCI Object Storage, or `scp` to your machine).
-Restoring is `pg_restore -U shahrkavi -d shahrkavi traffic.dump`.
+The original design (2025) ran PostGIS on a second Always Free micro instance
+over the OCI private network. That instance is gone; since 2026-12 the database
+is served from the legacy server over an SSH tunnel (this document).

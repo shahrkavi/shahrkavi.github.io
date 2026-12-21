@@ -8,6 +8,7 @@ import threading
 import traceback
 import zipfile
 import tempfile
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -18,6 +19,10 @@ from sqlalchemy import create_engine
 try:
     import psycopg
     from psycopg.rows import dict_row
+    try:
+        from psycopg_pool import ConnectionPool
+    except ImportError:  # pragma: no cover - falls back to per-request connects
+        ConnectionPool = None
 except ImportError:  # pragma: no cover
     psycopg = None
     dict_row = None
@@ -289,6 +294,37 @@ def database_url() -> str:
     return os.getenv("TRAFFIC_DATABASE_URL") or os.getenv("DATABASE_URL", "")
 
 
+_POOL = None
+_POOL_LOCK = threading.Lock()
+
+
+def _get_pool(url: str):
+    """Shared connection pool.
+
+    A fresh database connection costs seconds over the SSH tunnel to the
+    remote traffic database, so requests borrow warm connections instead.
+    Returns None when psycopg_pool is unavailable (caller falls back to
+    per-request connects).
+    """
+    global _POOL
+    if _POOL is None and ConnectionPool is not None:
+        with _POOL_LOCK:
+            if _POOL is None:
+                try:
+                    _POOL = ConnectionPool(
+                        conninfo=url,
+                        min_size=1,
+                        max_size=6,
+                        open=True,
+                        kwargs={"row_factory": dict_row},
+                        timeout=30,
+                    )
+                except Exception as exc:
+                    print(f"traffic connection pool unavailable: {exc}")
+    return _POOL
+
+
+@contextmanager
 def connect():
     if psycopg is None:
         raise HTTPException(status_code=503, detail="psycopg is not installed")
@@ -296,7 +332,15 @@ def connect():
     if not url:
         raise HTTPException(status_code=503, detail="Traffic database is not configured")
     try:
-        return psycopg.connect(url, row_factory=dict_row)
+        pool = _get_pool(url)
+        if pool is not None:
+            with pool.connection() as connection:
+                yield connection
+        else:
+            with psycopg.connect(url, row_factory=dict_row) as connection:
+                yield connection
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Traffic database unavailable: {exc}") from exc
 
