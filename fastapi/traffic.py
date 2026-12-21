@@ -189,7 +189,12 @@ def _run_traffic_export_job(job_id: str, request: TrafficExportRequest) -> None:
                 ORDER BY m.route_code, t.start_date, t.traffic_id
             """
             # Use SQLAlchemy engine for read_postgis (requires SQLAlchemy 2.0+)
-            engine = create_engine(database_url())
+            # SQLAlchemy needs the psycopg3 dialect spelled out; the raw URL
+            # stays libpq-compatible for psycopg.connect above.
+            db_url = database_url()
+            if db_url.startswith("postgresql://"):
+                db_url = "postgresql+psycopg://" + db_url[len("postgresql://"):]
+            engine = create_engine(db_url)
             gdf = gpd.read_postgis(shp_sql, engine, params=(date_from, date_to_exclusive, request.route_codes), geom_col='geometry')
             
             if gdf.empty:
