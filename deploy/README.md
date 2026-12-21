@@ -190,3 +190,23 @@ systemd runs the installed copy in `/etc/systemd/system/`, not the repo copy.
 The `fastapi/cache/` and `fastapi/downloads/` directories are runtime data and
 should not be removed during updates. Downloadable files are automatically
 expired after four hours.
+
+## OSM Overpass (project instance)
+
+OSM queries are served by the project's own Overpass instance with the Iran
+extract, running on the legacy laptop server (`overpass-iran` container,
+data updated daily):
+
+- **Public URL (for QGIS, QuickOSM, JOSM, …):**
+  `https://overpass.shahrkavi.ir/api/interpreter`
+  (ArvanCloud-proxied → the laptop's nginx → `127.0.0.1:12345`, rate-limited
+  at the origin to 30 req/min per IP; Arvan caches nothing on this route —
+  `X-Cache: BYPASS`.)
+- **App mirror order** (`/opt/shahrkavi/fastapi/.env` on khodemoon):
+  `OVERPASS_URLS` = tunnel instance first (`http://127.0.0.1:12345/api/interpreter`
+  via `traffic-db-tunnel.service`), then public mirrors (dresel.asia, nextgis,
+  private.coffee, overpass-api.de); `OVERPASS_PROJECT_URL` = the public URL
+  above as an extra fallback. All are env-overridable without redeploying.
+- The tunnel on khodemoon forwards two ports from the laptop: `5433`
+  (PostgreSQL) and `12345` (Overpass). Renewal of the `overpass.shahrkavi.ir`
+  TLS cert is certbot/nginx-managed on the laptop.
