@@ -11,6 +11,9 @@ same git main.
 public -> ArvanCloud -> origin IP (switchable)
                         ├─ 92.5.55.248   khodemoon (production)
                         └─ 37.148.42.56  laptop (hot standby)
+                             = ZMI 4G modem (WAN IP, static SIM)
+                               └─ WiFi LAN 192.168.21.0/24
+                                  └─ laptop "mail" 192.168.21.100 (DHCP reservation)
 ```
 
 - **App**: systemd `shahrkavi.service` on `127.0.0.1:8008`, current git main.
@@ -25,6 +28,25 @@ public -> ArvanCloud -> origin IP (switchable)
   (`127.0.0.1:12345`).
 - **`.env`**: the same file works on both boxes (all service URLs are
   `127.0.0.1` on each). Keep them in sync manually when secrets change.
+
+## Network (ZMI 4G modem, since 2026-12-21)
+
+The laptop sits behind the modem's NAT on WiFi. The modem (`192.168.21.1`,
+admin password in the ops notes) has:
+
+- **DHCP reservation**: `90:2e:1c:bf:4b:9a` -> `192.168.21.100` (the laptop)
+- **Port forwarding** (all TCP -> `192.168.21.100`):
+  `25:587` (web+mail), `993:995` (mail TLS), `8081` (telegram-bot-api),
+  `40000` (SSH + khodemoon tunnel). Not forwarded: 22, 8082.
+- The modem's WAN IP is the SIM's static `37.148.42.56` — Arvan origins and
+  the khodemoon tunnel target stay unchanged.
+- **Hairpin NAT does not work** on this modem: testing `--resolve ...:37.148.42.56`
+  from a LAN-side machine fails by design. Test the standby from outside
+  (e.g. khodemoon).
+- After any modem/network change, restart the tunnel on khodemoon
+  (`systemctl restart traffic-db-tunnel`): its SSH connect can stay wedged
+  forever through the WARP route while the path is down, and systemd sees
+  no failure to restart on.
 
 ## Keeping it live
 
@@ -54,6 +76,9 @@ Restore the origin address `92.5.55.248` on the same four records. The standby
 keeps syncing, so it stays ready for the next event.
 
 ## Test the standby without switching DNS (any time)
+
+From **outside** the modem's LAN (e.g. khodemoon — hairpin NAT is not
+supported by the modem):
 
 ```bash
 curl --resolve data.shahrkavi.ir:443:37.148.42.56 https://data.shahrkavi.ir/healthz
