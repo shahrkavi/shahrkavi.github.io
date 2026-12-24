@@ -127,7 +127,8 @@ def get_tag_values(key: str = Query(..., description="OSM tag key, e.g. highway"
 
 
 def _build_overpass_query(filters: List[dict], bbox: List[float],
-                          mode: str, limit: Optional[int] = None) -> str:
+                          mode: str, limit: Optional[int] = None,
+                          types: Optional[set] = None) -> str:
     """
     Build an Overpass QL query. Each key/value pair is a separate sub-query
     and the sub-queries are UNION-ed, so multiple pairs are OR-ed together
@@ -138,8 +139,31 @@ def _build_overpass_query(filters: List[dict], bbox: List[float],
       - "center"         -> out tags center
       - "geom"           -> out tags center geom
       - "geom_light"     -> out geom (no tags - just geometry for classification)
+
+    types optionally restricts the queried element classes (point / polyline /
+    polygon). This matters on large areas: `out ... <limit>` emits nodes before
+    ways before relations, so an unrestricted nwr query can spend the whole
+    limit on highway=* nodes (crossings, signals) and return zero lines even
+    though thousands of ways match.
     """
     south, west, north, east = bbox
+    # Overpass selector per geometry class. Closed ways classify as polygons
+    # client-side, so polygons fetch ways + relations and filter afterwards
+    # (Overpass QL has no "closed ways only" selector).
+    selectors_by_type = {
+        "point": ("node",),
+        "polyline": ("way",),
+        "polygon": ("way", "rel"),
+    }
+    if types:
+        selectors: List[str] = []
+        for t in ("point", "polyline", "polygon"):
+            for sel in selectors_by_type.get(t, ()):
+                if sel not in selectors:
+                    selectors.append(sel)
+    else:
+        selectors = ["nwr"]
+
     sub_queries = []
     for f in filters:
         key = (f.get("key") or "").strip()
@@ -150,7 +174,8 @@ def _build_overpass_query(filters: List[dict], bbox: List[float],
         else:
             value = (f.get("value") or "").strip()
             tag = f'["{key}"="{value}"]'
-        sub_queries.append(f"nwr{tag}({south},{west},{north},{east});")
+        for sel in selectors:
+            sub_queries.append(f"{sel}{tag}({south},{west},{north},{east});")
 
     if not sub_queries:
         raise ValueError("حداقل یک فیلتر کلید-مقدار الزامی است")
@@ -412,7 +437,7 @@ def _element_to_feature(elem: dict) -> dict:
 def _run_overpass(filters: List[dict], bbox: List[float],
                   mode: str, limit: Optional[int],
                   types: Optional[set] = None) -> tuple[List[dict], bool]:
-    query = _build_overpass_query(filters, bbox, mode, limit)
+    query = _build_overpass_query(filters, bbox, mode, limit, types)
     data = _overpass_post(query)
     elements = data.get("elements", [])
     if types:
