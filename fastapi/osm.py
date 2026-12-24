@@ -443,18 +443,17 @@ def _element_to_feature(elem: dict) -> dict:
 def _run_overpass(filters: List[dict], bbox: List[float],
                   mode: str, limit: Optional[int],
                   types: Optional[set] = None) -> tuple[List[dict], bool]:
-    if types:
-        # One query per geometry group so the output limit is not shared
-        # across classes (nodes would eat it before any way is emitted).
-        groups: List[Optional[List[str]]] = []
-        if "point" in types:
-            groups.append(["node"])
-        line_types = types & {"polyline", "polygon"}
-        if line_types:
-            group = ["way"] + (["rel"] if "polygon" in line_types else [])
-            groups.append(group)
-    else:
-        groups = [None]
+    # One query per geometry group so the output limit is not shared across
+    # classes (nodes would eat it before any way is emitted). Without a type
+    # filter all three classes are queried the same way.
+    group_types = types or {"point", "polyline", "polygon"}
+    groups: List[Optional[List[str]]] = []
+    if "point" in group_types:
+        groups.append(["node"])
+    line_types = group_types & {"polyline", "polygon"}
+    if line_types:
+        group = ["way"] + (["rel"] if "polygon" in line_types else [])
+        groups.append(group)
 
     elements: List[dict] = []
     for group in groups:
