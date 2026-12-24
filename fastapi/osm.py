@@ -128,7 +128,8 @@ def get_tag_values(key: str = Query(..., description="OSM tag key, e.g. highway"
 
 def _build_overpass_query(filters: List[dict], bbox: List[float],
                           mode: str, limit: Optional[int] = None,
-                          types: Optional[set] = None) -> str:
+                          types: Optional[set] = None,
+                          selectors: Optional[List[str]] = None) -> str:
     """
     Build an Overpass QL query. Each key/value pair is a separate sub-query
     and the sub-queries are UNION-ed, so multiple pairs are OR-ed together
@@ -155,14 +156,19 @@ def _build_overpass_query(filters: List[dict], bbox: List[float],
         "polyline": ("way",),
         "polygon": ("way", "rel"),
     }
-    if types:
-        selectors: List[str] = []
-        for t in ("point", "polyline", "polygon"):
-            for sel in selectors_by_type.get(t, ()):
-                if sel not in selectors:
-                    selectors.append(sel)
-    else:
-        selectors = ["nwr"]
+    if selectors is None:
+        if types:
+            selectors = []
+            for t in ("point", "polyline", "polygon"):
+                if t not in types:
+                    continue
+                for sel in selectors_by_type.get(t, ()):
+                    if sel not in selectors:
+                        selectors.append(sel)
+            if not selectors:
+                selectors = ["nwr"]
+        else:
+            selectors = ["nwr"]
 
     sub_queries = []
     for f in filters:
@@ -437,9 +443,25 @@ def _element_to_feature(elem: dict) -> dict:
 def _run_overpass(filters: List[dict], bbox: List[float],
                   mode: str, limit: Optional[int],
                   types: Optional[set] = None) -> tuple[List[dict], bool]:
-    query = _build_overpass_query(filters, bbox, mode, limit, types)
-    data = _overpass_post(query)
-    elements = data.get("elements", [])
+    if types:
+        # One query per geometry group so the output limit is not shared
+        # across classes (nodes would eat it before any way is emitted).
+        groups: List[Optional[List[str]]] = []
+        if "point" in types:
+            groups.append(["node"])
+        line_types = types & {"polyline", "polygon"}
+        if line_types:
+            group = ["way"] + (["rel"] if "polygon" in line_types else [])
+            groups.append(group)
+    else:
+        groups = [None]
+
+    elements: List[dict] = []
+    for group in groups:
+        query = _build_overpass_query(filters, bbox, mode, limit, types, selectors=group)
+        data = _overpass_post(query)
+        elements.extend(data.get("elements", []))
+
     if types:
         elements = [el for el in elements if _element_geom_type(el) in types]
 
