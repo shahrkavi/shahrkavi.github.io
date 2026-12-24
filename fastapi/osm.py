@@ -11,11 +11,14 @@ import concurrent.futures
 import io
 import json
 import os
+import queue
 import tempfile
 import threading
 import time
+import uuid
 import zipfile
 from datetime import datetime
+from pathlib import Path
 from typing import Dict, List, Optional
 
 import geopandas as gpd
@@ -839,6 +842,169 @@ def osm_export(
         content=content,
         media_type=media,
         headers={"Content-Disposition": f'attachment; filename="osm_{filename}.{ext}"'},
+    )
+
+
+# === Queued exports (large jobs -> the processing page) ===
+
+# Export jobs write their files here; the shared downloads TTL cleanup
+# (see landsat.py) expires them automatically.
+DOWNLOADS_DIR = Path(os.path.dirname(os.path.abspath(__file__))) / "downloads"
+
+OSM_JOBS: Dict[str, dict] = {}
+OSM_JOB_QUEUE: queue.Queue = queue.Queue()
+JOB_LIMIT_MAX = 50_000
+
+
+class OsmExportJobRequest(BaseModel):
+    north: float
+    south: float
+    east: float
+    west: float
+    filters: list
+    type: Optional[str] = None
+    format: str = "shp"
+    limit: int = 20_000
+
+
+def _update_osm_job(job_id: str, **fields) -> None:
+    job = OSM_JOBS.get(job_id)
+    if job is not None:
+        job.update(fields)
+
+
+def _run_osm_export_job(job_id: str, request: "OsmExportJobRequest") -> None:
+    _update_osm_job(
+        job_id, status="running", started_at=datetime.utcnow().isoformat(),
+        progress=5, message="در حال دریافت داده‌ها از Overpass...",
+    )
+    try:
+        bbox = _bbox_param(request.north, request.south, request.east, request.west)
+        filters_list = _parse_filters(json.dumps(request.filters, ensure_ascii=False))
+        if not filters_list:
+            raise ValueError("حداقل یک فیلتر کلید-مقدار الزامی است")
+        types = _parse_types(request.type)
+        fmt = request.format.strip().lower()
+        if fmt not in EXPORT_FORMATS:
+            raise ValueError("فرمت خروجی نامعتبر است")
+
+        features_by_layer: Dict[str, List[dict]] = {}
+        for index, f in enumerate(filters_list):
+            features, _ = _run_overpass([f], bbox, "geom", request.limit, types=types)
+            for feat in features:
+                feat.setdefault("properties", {})["layer"] = _layer_name(f)
+            features_by_layer[_layer_name(f)] = features
+            progress = 10 + int(55 * (index + 1) / len(filters_list))
+            _update_osm_job(
+                job_id, progress=progress,
+                message=f"در حال دریافت داده‌ها ({index + 1}/{len(filters_list)})...",
+            )
+
+        all_features = [ft for feats in features_by_layer.values() for ft in feats]
+        if not all_features:
+            raise ValueError("هیچ عنصری برای خروجی یافت نشد")
+
+        _update_osm_job(job_id, progress=75, message="در حال تبدیل به فرمت خروجی...")
+        if fmt == "shp":
+            content = _export_shp(features_by_layer)
+        elif fmt == "csv":
+            content = _export_csv(_features_to_gdf(all_features))
+        else:
+            content = _export_single_file(_features_to_gdf(all_features), fmt)
+
+        _, _, ext = EXPORT_FORMATS[fmt]
+        filename = f"osm_export_{job_id}.{ext}"
+        DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+        (DOWNLOADS_DIR / filename).write_bytes(content)
+
+        _update_osm_job(
+            job_id, status="success", progress=100,
+            finished_at=datetime.utcnow().isoformat(),
+            total=len(all_features),
+            message=f"فایل خروجی آماده است ({len(all_features)} عنصر)",
+            download_url=f"/osm/job-download/{filename}",
+        )
+    except Exception as exc:
+        _update_osm_job(
+            job_id, status="failed", finished_at=datetime.utcnow().isoformat(),
+            message=str(exc) or "خطا در ساخت فایل خروجی",
+        )
+
+
+def _osm_job_worker() -> None:
+    while True:
+        try:
+            job_id, request = OSM_JOB_QUEUE.get()
+            _run_osm_export_job(job_id, request)
+        except Exception as exc:
+            print(f"OSM job worker error: {exc}")
+        finally:
+            OSM_JOB_QUEUE.task_done()
+
+
+_osm_worker_thread = threading.Thread(
+    target=_osm_job_worker, daemon=True, name="osm-export-worker"
+)
+_osm_worker_thread.start()
+
+
+@router.post("/export-job")
+def osm_export_job(request: OsmExportJobRequest):
+    """Queue a large OSM export; the result is prepared in the background."""
+    if not 1 <= request.limit <= JOB_LIMIT_MAX:
+        raise HTTPException(status_code=400, detail=f"حد مجاز بین ۱ تا {JOB_LIMIT_MAX} است")
+    if request.format.strip().lower() not in EXPORT_FORMATS:
+        raise HTTPException(status_code=400, detail="فرمت خروجی نامعتبر است")
+    if not _parse_filters(json.dumps(request.filters, ensure_ascii=False)):
+        raise HTTPException(status_code=400, detail="حداقل یک فیلتر کلید-مقدار الزامی است")
+    _parse_types(request.type)
+    _bbox_param(request.north, request.south, request.east, request.west)
+
+    job_id = uuid.uuid4().hex[:12]
+    OSM_JOBS[job_id] = {
+        "job_id": job_id,
+        "status": "queued",
+        "progress": 0,
+        "message": "در صف پردازش",
+        "dataset": "OSM",
+        "process_type": "osm_export",
+        "format": request.format.strip().lower(),
+        "limit": request.limit,
+        "created_at": datetime.utcnow().isoformat(),
+    }
+    OSM_JOB_QUEUE.put((job_id, request))
+    return {
+        "success": True,
+        "job_id": job_id,
+        "status": "queued",
+        "message": "درخواست در صف پردازش قرار گرفت",
+        "job_url": f"/osm/jobs/{job_id}",
+    }
+
+
+@router.get("/jobs")
+def osm_jobs():
+    jobs = sorted(OSM_JOBS.values(), key=lambda j: j.get("created_at") or "", reverse=True)
+    return {"success": True, "jobs": jobs[:20]}
+
+
+@router.get("/jobs/{job_id}")
+def osm_job(job_id: str):
+    job = OSM_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="کار پردازش یافت نشد")
+    return job
+
+
+@router.get("/job-download/{filename}")
+def osm_job_download(filename: str):
+    safe_name = os.path.basename(filename)
+    path = DOWNLOADS_DIR / safe_name
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="فایل دانلود یافت نشد")
+    return Response(
+        content=path.read_bytes(),
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
     )
 
 

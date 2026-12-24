@@ -555,7 +555,43 @@ function runTrafficExport() {
             return;
         }
 
+        // Big results (more than 5000 features) run as a queued job on the
+        // processing page instead of a direct browser download.
+        let expected = 0;
+        names.forEach(name => {
+            const counts = (byName[name] || {}).counts || {};
+            types.forEach(t => { expected += counts[t] || 0; });
+        });
+
         const format = document.getElementById('osmExportFormat')?.value || 'shp';
+
+        if (expected > 5000) {
+            showToast('خروجی بزرگ است؛ در حال ارسال به صف پردازش...', 'info');
+            fetch(`${API_BASE}/osm/export-job`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    north: bounds.north,
+                    south: bounds.south,
+                    east: bounds.east,
+                    west: bounds.west,
+                    filters,
+                    type: types.join(','),
+                    format,
+                    limit: Math.min(Math.max(expected, 5000), 50000),
+                }),
+            })
+                .then(r => {
+                    if (!r.ok) throw new Error('خطا در ایجاد درخواست صف پردازش');
+                    return r.json();
+                })
+                .then(data => {
+                    window.location.href = `processing.html?job=${encodeURIComponent(data.job_id)}&source=osm`;
+                })
+                .catch(error => showToast(error.message, 'error'));
+            return;
+        }
+
         const params = new URLSearchParams({
             north: bounds.north,
             south: bounds.south,
