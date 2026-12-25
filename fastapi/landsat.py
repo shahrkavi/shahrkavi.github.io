@@ -2282,7 +2282,7 @@ def _run_job(job_id: str, request: ProcessRequest) -> None:
             progress=100,
             finished_at=datetime.utcnow().isoformat(),
             output_path=str(final_path),
-            download_url=f"/landsat/download-processed?path={final_filename}",
+            download_url=f"/landsat/download-processed/{final_filename}",
             preview_url=preview_url,
             message="پردازش با موفقیت انجام شد",
         )
@@ -2591,6 +2591,23 @@ async def download_processed(path: str = Query(..., description="Filename in dow
         if not file_path.exists():
             raise HTTPException(status_code=404, detail="فایل یافت نشد")
         return FileResponse(file_path, media_type="application/octet-stream", filename=path)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="مسیر نامعتبر")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/download-processed/{filename}")
+async def download_processed_file(filename: str):
+    """Download a processed file via a path-unique URL (CDN-cacheable)."""
+    try:
+        file_path = safe_path(DOWNLOADS_DIR, filename)
+        if not file_path.exists():
+            raise HTTPException(status_code=404, detail="فایل یافت نشد")
+        return FileResponse(
+            file_path, media_type="application/octet-stream", filename=filename,
+            headers={"Cache-Control": "public, max-age=14400, immutable"},
+        )
     except ValueError:
         raise HTTPException(status_code=400, detail="مسیر نامعتبر")
     except Exception as e:

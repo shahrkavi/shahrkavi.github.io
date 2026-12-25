@@ -25,7 +25,7 @@ import geopandas as gpd
 import pandas as pd
 import requests
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 from shapely.geometry import shape
 
@@ -1074,9 +1074,10 @@ def osm_job_download(filename: str):
     path = DOWNLOADS_DIR / safe_name
     if not path.is_file():
         raise HTTPException(status_code=404, detail="فایل دانلود یافت نشد")
-    return Response(
-        content=path.read_bytes(),
-        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+    return FileResponse(
+        path,
+        filename=safe_name,
+        headers={"Cache-Control": "public, max-age=14400, immutable"},
     )
 
 
