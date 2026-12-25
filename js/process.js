@@ -555,17 +555,19 @@ function runTrafficExport() {
             return;
         }
 
-        // Big results (more than 5000 features) run as a queued job on the
-        // processing page instead of a direct browser download.
+        // Big or truncated results run as a queued job on the processing page
+        // (the job fetches ALL matching features in batches); small complete
+        // ones download directly.
         let expected = 0;
         names.forEach(name => {
             const counts = (byName[name] || {}).counts || {};
             types.forEach(t => { expected += counts[t] || 0; });
         });
+        const isTruncated = !!(AppState.osmInfo && AppState.osmInfo.truncated);
 
         const format = document.getElementById('osmExportFormat')?.value || 'shp';
 
-        if (expected > 5000) {
+        if (expected > 5000 || isTruncated) {
             showToast('خروجی بزرگ است؛ در حال ارسال به صف پردازش...', 'info');
             fetch(`${API_BASE}/osm/export-job`, {
                 method: 'POST',
@@ -578,7 +580,6 @@ function runTrafficExport() {
                     filters,
                     type: types.join(','),
                     format,
-                    limit: Math.min(Math.max(expected, 5000), 50000),
                 }),
             })
                 .then(r => {

@@ -196,6 +196,8 @@ def _build_overpass_query(filters: List[dict], bbox: List[float],
 
     if mode == "geom_light":
         out_mode = "geom"
+    elif mode == "ids":
+        out_mode = "ids"
     else:
         out_mode = "tags center" if mode == "center" else "tags center geom"
     limit_str = f" {limit}" if limit else ""
@@ -314,7 +316,7 @@ def _overpass_attempt(query: str) -> tuple:
     return None, weak_result, had_failure
 
 
-def _overpass_post(query: str) -> dict:
+def _overpass_post(query: str, use_cache: bool = True) -> dict:
     """POST an Overpass query and return the first valid (non-empty) result.
 
     The primary public endpoint is queried first with a short budget - most
@@ -330,9 +332,11 @@ def _overpass_post(query: str) -> dict:
     once (2s later) before it is trusted - that combination usually means
     throttling, not real absence of data.
 
-    Non-empty results are cached briefly (see OVERPASS_CACHE_TTL).
+    Non-empty results are cached briefly (see OVERPASS_CACHE_TTL). One-shot
+    bulk queries (chunked job fetches) can pass use_cache=False to keep the
+    cache small.
     """
-    cached = _overpass_cache_get(query)
+    cached = _overpass_cache_get(query) if use_cache else None
     if cached is not None:
         return cached
 
@@ -340,7 +344,8 @@ def _overpass_post(query: str) -> dict:
     for attempt in range(2):
         data, weak, had_failure = _overpass_attempt(query)
         if data is not None:
-            _overpass_cache_put(query, data)
+            if use_cache:
+                _overpass_cache_put(query, data)
             return data
         if weak is not None and not had_failure:
             return weak
@@ -443,20 +448,27 @@ def _element_to_feature(elem: dict) -> dict:
     }
 
 
-def _run_overpass(filters: List[dict], bbox: List[float],
-                  mode: str, limit: Optional[int],
-                  types: Optional[set] = None) -> tuple[List[dict], bool]:
-    # One query per geometry group so the output limit is not shared across
-    # classes (nodes would eat it before any way is emitted). Without a type
-    # filter all three classes are queried the same way.
+def _selector_groups(types: Optional[set]) -> List[List[str]]:
+    """Element-selector groups to query for the wanted geometry classes.
+
+    One group per query so the output limit is not shared across classes
+    (nodes would eat it before any way is emitted). Without a type filter all
+    three classes are queried.
+    """
     group_types = types or {"point", "polyline", "polygon"}
-    groups: List[Optional[List[str]]] = []
+    groups: List[List[str]] = []
     if "point" in group_types:
         groups.append(["node"])
     line_types = group_types & {"polyline", "polygon"}
     if line_types:
-        group = ["way"] + (["rel"] if "polygon" in line_types else [])
-        groups.append(group)
+        groups.append(["way"] + (["rel"] if "polygon" in line_types else []))
+    return groups
+
+
+def _run_overpass(filters: List[dict], bbox: List[float],
+                  mode: str, limit: Optional[int],
+                  types: Optional[set] = None) -> tuple[List[dict], bool]:
+    groups = _selector_groups(types)
 
     elements: List[dict] = []
     for group in groups:
@@ -469,6 +481,54 @@ def _run_overpass(filters: List[dict], bbox: List[float],
 
     features = [_element_to_feature(el) for el in elements]
     truncated = bool(limit) and len(features) >= limit
+    return features, truncated
+
+
+CHUNK_IDS = 20_000
+
+
+def _run_overpass_chunked(filters: List[dict], bbox: List[float],
+                          types: Optional[set] = None,
+                          cap: int = 250_000) -> tuple[List[dict], bool]:
+    """Fetch ALL matching elements in batches (queued-job path).
+
+    A single `out ... <limit>` statement can never return more than the limit,
+    so this first collects every matching element id (`out ids`, cheap) and
+    then fetches the geometry in batches. Returns (features, truncated) where
+    truncated means the cap was hit.
+    """
+    elements: List[dict] = []
+    truncated = False
+
+    for group in _selector_groups(types):
+        ids_query = _build_overpass_query(filters, bbox, "ids", None, selectors=group)
+        ids_data = _overpass_post(ids_query)
+        ids_by_type: Dict[str, List[str]] = {}
+        for el in ids_data.get("elements", []):
+            ids_by_type.setdefault(el.get("type", ""), []).append(str(el.get("id")))
+
+        for etype, id_list in ids_by_type.items():
+            for start in range(0, len(id_list), CHUNK_IDS):
+                if len(elements) >= cap:
+                    truncated = True
+                    break
+                chunk = id_list[start:start + CHUNK_IDS]
+                query = (
+                    "[out:json][timeout:300];\n(\n"
+                    f"{etype}(id:{','.join(chunk)});\n"
+                    ");\nout tags center geom;\n"
+                )
+                data = _overpass_post(query, use_cache=False)
+                elements.extend(data.get("elements", []))
+            if truncated:
+                break
+        if truncated:
+            break
+
+    if types:
+        elements = [el for el in elements if _element_geom_type(el) in types]
+
+    features = [_element_to_feature(el) for el in elements]
     return features, truncated
 
 
@@ -575,18 +635,20 @@ def osm_search_layers(
         name = "_".join(name_parts)
 
         try:
-            query = _build_overpass_query([f], bbox, "geom_light", limit)
-            data = _overpass_post(query)
-            elements = data.get("elements", [])
+            features, layer_truncated = _run_overpass([f], bbox, "geom_light", limit)
+            exact_total = _run_overpass_count([f], bbox)
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"خطا در ارتباط با سرور Overpass: {str(e)}")
 
         counts = {"point": 0, "polyline": 0, "polygon": 0}
-        for el in elements:
-            counts[_element_geom_type(el)] += 1
-        layer_total = counts["point"] + counts["polyline"] + counts["polygon"]
+        class_of_geom = {"Point": "point", "LineString": "polyline", "Polygon": "polygon"}
+        for feat in features:
+            key = class_of_geom.get((feat.get("geometry") or {}).get("type"))
+            if key:
+                counts[key] += 1
+        layer_total = exact_total if exact_total is not None else sum(counts.values())
         total += layer_total
-        if layer_total >= limit:
+        if layer_truncated:
             truncated_any = True
 
         single_filters = json.dumps([f], ensure_ascii=False)
@@ -853,7 +915,8 @@ DOWNLOADS_DIR = Path(os.path.dirname(os.path.abspath(__file__))) / "downloads"
 
 OSM_JOBS: Dict[str, dict] = {}
 OSM_JOB_QUEUE: queue.Queue = queue.Queue()
-JOB_LIMIT_MAX = 50_000
+JOB_LIMIT_MAX = 500_000
+JOB_DEFAULT_CAP = 250_000
 
 
 class OsmExportJobRequest(BaseModel):
@@ -864,7 +927,7 @@ class OsmExportJobRequest(BaseModel):
     filters: list
     type: Optional[str] = None
     format: str = "shp"
-    limit: int = 20_000
+    limit: Optional[int] = None
 
 
 def _update_osm_job(job_id: str, **fields) -> None:
@@ -888,12 +951,18 @@ def _run_osm_export_job(job_id: str, request: "OsmExportJobRequest") -> None:
         if fmt not in EXPORT_FORMATS:
             raise ValueError("فرمت خروجی نامعتبر است")
 
+        truncated_any = False
         features_by_layer: Dict[str, List[dict]] = {}
         for index, f in enumerate(filters_list):
-            features, _ = _run_overpass([f], bbox, "geom", request.limit, types=types)
+            features, layer_truncated = _run_overpass_chunked(
+                [f], bbox, types=types,
+                cap=request.limit or JOB_DEFAULT_CAP,
+            )
             for feat in features:
                 feat.setdefault("properties", {})["layer"] = _layer_name(f)
             features_by_layer[_layer_name(f)] = features
+            if layer_truncated:
+                truncated_any = True
             progress = 10 + int(55 * (index + 1) / len(filters_list))
             _update_osm_job(
                 job_id, progress=progress,
@@ -921,7 +990,10 @@ def _run_osm_export_job(job_id: str, request: "OsmExportJobRequest") -> None:
             job_id, status="success", progress=100,
             finished_at=datetime.utcnow().isoformat(),
             total=len(all_features),
-            message=f"فایل خروجی آماده است ({len(all_features)} عنصر)",
+            truncated=truncated_any,
+            message=(f"فایل خروجی آماده است ({len(all_features)} عنصر)"
+                     + (" — توجه: به سقف تعداد عناصر رسیدیم و نتیجه ممکن است ناقص باشد"
+                        if truncated_any else "")),
             download_url=f"/osm/job-download/{filename}",
         )
     except Exception as exc:
@@ -951,7 +1023,7 @@ _osm_worker_thread.start()
 @router.post("/export-job")
 def osm_export_job(request: OsmExportJobRequest):
     """Queue a large OSM export; the result is prepared in the background."""
-    if not 1 <= request.limit <= JOB_LIMIT_MAX:
+    if request.limit is not None and not 1 <= request.limit <= JOB_LIMIT_MAX:
         raise HTTPException(status_code=400, detail=f"حد مجاز بین ۱ تا {JOB_LIMIT_MAX} است")
     if request.format.strip().lower() not in EXPORT_FORMATS:
         raise HTTPException(status_code=400, detail="فرمت خروجی نامعتبر است")
