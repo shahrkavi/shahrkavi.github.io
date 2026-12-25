@@ -135,7 +135,8 @@ function showJob(job) {
             document.getElementById('jobSceneCountLabel').textContent =
                 toFaNum((job.scene_ids || []).length);
         }
-        document.getElementById('jobCreatedLabel').textContent = toFaDate(job.created_at);
+        document.getElementById('jobCreatedLabel').textContent = toFaDate(job.created_at)
+            + (Number.isFinite(job.file_size) ? ' — ' + (job.file_size / 1048576).toFixed(1) + ' MB' : '');
 
         // Status icon + title
         const statusArea = document.getElementById('jobStatusArea');

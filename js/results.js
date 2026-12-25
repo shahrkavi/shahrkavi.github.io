@@ -719,7 +719,7 @@ tbody.innerHTML = currentResults.map(item => `
             dl.onclick = (e) => {
                 e.preventDefault();
                 withButtonLoading(dl, () =>
-                    fetchAndDownload(`${API_BASE}/overture/buildings/download?${ovtParams(50000)}`, 'overture_buildings.geojson'),
+            resilientDownload(`${API_BASE}/overture/buildings/download?${ovtParams(50000)}`, 'overture_buildings.geojson'),
                     'در حال دانلود...'
                 );
             };
@@ -1124,7 +1124,7 @@ tbody.innerHTML = currentResults.map(item => `
             }));
         });
         tbody.querySelectorAll('.ghs-download').forEach(button => {
-            button.addEventListener('click', () => withButtonLoading(button, () => fetchAndDownload(`${API_BASE}${button.dataset.url}`, `GHS_${button.closest('tr').querySelector('td').textContent.trim()}.tif`), 'در حال ساخت رستر...'));
+            button.addEventListener('click', () => withButtonLoading(button, () => resilientDownload(`${API_BASE}${button.dataset.url}`, `GHS_${button.closest('tr').querySelector('td').textContent.trim()}.tif`), 'در حال ساخت رستر...'));
         });
     }
 

@@ -1074,14 +1074,14 @@ function runTrafficExport() {
         if (url) {
             // download_url may be API-relative ("/landsat/...") — resolve it
             const absolute = url.startsWith('/') ? (window.API_BASE || '') + url : url;
-            window.open(absolute, '_blank');
+            resilientDownload(absolute, url.split('/').pop().split('?')[0] || 'processed.tif');
             showToast('دانلود آغاز شد', 'success');
             return;
         }
 
         if (path) {
             // Try to trigger download via backend
-            return fetchAndDownload(
+            return resilientDownload(
                 `${API_BASE}/landsat/download-processed?path=${encodeURIComponent(path)}`,
                 path.split('/').pop() || 'processed.tif'
             )

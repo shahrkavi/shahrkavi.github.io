@@ -30,7 +30,7 @@ from datetime import datetime
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 try:
@@ -289,10 +289,15 @@ def buildings_download(
     """Buildings as a GeoJSON file attachment."""
     bbox = _bbox_param(north, south, east, west)
     fc, _total, _truncated = _buildings_fc(bbox, limit)
-    return Response(
-        content=json.dumps(fc, ensure_ascii=False),
+    # Write through a temp file so the response streams with byte-range
+    # support - large exports on shaped connections rely on it.
+    DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = DOWNLOADS_DIR / f"overture_buildings_{uuid.uuid4().hex[:10]}.geojson"
+    out_path.write_text(json.dumps(fc, ensure_ascii=False), encoding="utf-8")
+    return FileResponse(
+        out_path,
         media_type="application/geo+json",
-        headers={"Content-Disposition": 'attachment; filename="overture_buildings.geojson"'},
+        filename="overture_buildings.geojson",
     )
 
 
@@ -526,11 +531,13 @@ async def download_ovt_export(file: str):
         { "zip": "shp" }.get(ext, ext),
         ("unknown", "application/octet-stream", ext),
     )
-    return Response(
-        content=file_path.read_bytes(),
+    return FileResponse(
+        file_path,
         media_type=media,
+        filename=file,
         headers={
             "Content-Disposition": f'attachment; filename="{file}"',
             "Access-Control-Expose-Headers": "Content-Disposition",
+            "Cache-Control": "public, max-age=14400, immutable",
         },
     )

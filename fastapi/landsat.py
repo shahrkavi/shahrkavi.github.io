@@ -2283,6 +2283,7 @@ def _run_job(job_id: str, request: ProcessRequest) -> None:
             finished_at=datetime.utcnow().isoformat(),
             output_path=str(final_path),
             download_url=f"/landsat/download-processed/{final_filename}",
+            file_size=(final_dir / final_filename).stat().st_size,
             preview_url=preview_url,
             message="پردازش با موفقیت انجام شد",
         )
@@ -2524,8 +2525,19 @@ async def process_bands(band_paths: Dict[str, Path], process_type: str,
         # reaching this point is an unsupported operation.
         raise ValueError(f"Unsupported process type: {process_type}")
 
-    # Write output
+    # Write output - DEFLATE-compressed and tiled: processed GeoTIFFs are
+    # typically 2-4x smaller, which matters a lot for users on slow or
+    # shaped connections (float data uses the floating-point predictor).
     output_path = output_dir / f"{scene_id}_{process_type}.tif"
+    profile.update(
+        compress="deflate",
+        predictor=3 if str(profile.get("dtype", "")).startswith("float") else 2,
+        zlevel=9,
+        tiled=True,
+        blockxsize=256,
+        blockysize=256,
+        BIGTIFF="IF_SAFER",
+    )
     with rasterio.open(output_path, 'w', **profile) as dst:
         if result.ndim == 2:
             dst.write(result, 1)

@@ -990,6 +990,7 @@ def _run_osm_export_job(job_id: str, request: "OsmExportJobRequest") -> None:
             job_id, status="success", progress=100,
             finished_at=datetime.utcnow().isoformat(),
             total=len(all_features),
+            file_size=len(content),
             truncated=truncated_any,
             message=(f"فایل خروجی آماده است ({len(all_features)} عنصر)"
                      + (" — توجه: به سقف تعداد عناصر رسیدیم و نتیجه ممکن است ناقص باشد"

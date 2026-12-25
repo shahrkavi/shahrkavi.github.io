@@ -763,6 +763,140 @@ async function fetchAndDownload(url, fallbackFilename) {
 }
 
 /**
+ * Resilient download for large files.
+ *
+ * On shaped/throttled connections a plain browser download freezes after
+ * the first tens of KB. This fetches parallel ranged chunks with a stall
+ * watchdog and per-chunk retries, writing straight to disk through the
+ * File System Access API (Chrome/Edge). Falls back to a plain native
+ * download on other browsers and for small or non-resumable responses.
+ */
+async function resilientDownload(url, filename) {
+    const plainDownload = () => {
+        const a = document.createElement('a');
+        a.href = url;
+        if (filename) a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+    };
+
+    if (!window.showSaveFilePicker || typeof fetch !== 'function') {
+        plainDownload();
+        return;
+    }
+
+    let size = 0;
+    let rangeOk = false;
+    try {
+        const head = await fetch(url, { method: 'HEAD' });
+        if (!head.ok) throw new Error('HTTP ' + head.status);
+        size = Number(head.headers.get('Content-Length')) || 0;
+        rangeOk = (head.headers.get('Accept-Ranges') || '').includes('bytes');
+    } catch (e) { /* leave zeros: fall back below */ }
+
+    if (!rangeOk || size < 8 * 1024 * 1024) {
+        plainDownload();
+        return;
+    }
+
+    let writable;
+    try {
+        const handle = await window.showSaveFilePicker({ suggestedName: filename || 'download' });
+        writable = await handle.createWritable();
+    } catch (e) {
+        if (e && e.name === 'AbortError') return;
+        plainDownload();
+        return;
+    }
+
+    const CHUNK = 4 * 1024 * 1024;
+    const WORKERS = 6;
+    const total = Math.ceil(size / CHUNK);
+    const buffers = new Array(total).fill(null);
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    let nextIndex = 0;
+    let written = 0;
+    let transferred = 0;
+    let fatal = null;
+    const started = Date.now();
+
+    const card = document.createElement('div');
+    card.style.cssText = 'position:fixed;bottom:16px;left:16px;z-index:4000;background:#0b1220;color:#e8eef7;' +
+        'padding:10px 14px;border-radius:10px;font-size:12px;box-shadow:0 6px 24px rgba(0,0,0,.35);direction:rtl;';
+    document.body.appendChild(card);
+    const paint = (extra) => {
+        const pct = size ? Math.min(100, (transferred / size) * 100) : 0;
+        const secs = Math.max(1, (Date.now() - started) / 1000);
+        const speed = (transferred / 1048576) / secs;
+        card.textContent = `در حال دانلود: ${pct.toFixed(0)}٪ (${(transferred / 1048576).toFixed(1)} از ${(size / 1048576).toFixed(1)} مگابایت، ${speed.toFixed(2)} مگابایت/ثانیه)` + (extra ? ` — ${extra}` : '');
+    };
+    paint();
+
+    async function fetchChunk(i) {
+        const start = i * CHUNK;
+        const end = Math.min(size - 1, start + CHUNK - 1);
+        for (let attempt = 1; attempt <= 10; attempt++) {
+            const controller = new AbortController();
+            const watchdog = setTimeout(() => controller.abort(), 20000);
+            try {
+                const res = await fetch(url, {
+                    headers: { Range: `bytes=${start}-${end}` },
+                    signal: controller.signal,
+                });
+                clearTimeout(watchdog);
+                if (res.status !== 206) throw new Error('HTTP ' + res.status);
+                const buf = new Uint8Array(await res.arrayBuffer());
+                transferred += buf.byteLength;
+                paint();
+                return buf;
+            } catch (e) {
+                clearTimeout(watchdog);
+                if (attempt >= 10) throw e;
+                paint(`تلاش مجدد بخش ${i + 1} (${attempt})`);
+                await sleep(1200 * attempt);
+            }
+        }
+    }
+
+    const workers = [];
+    for (let w = 0; w < WORKERS; w++) {
+        workers.push((async () => {
+            try {
+                while (true) {
+                    if (nextIndex >= total) return;
+                    // bounded read-ahead keeps memory usage in check
+                    if (nextIndex >= written + WORKERS * 2) { await sleep(150); continue; }
+                    const i = nextIndex++;
+                    buffers[i] = await fetchChunk(i);
+                }
+            } catch (e) { fatal = e; }
+        })());
+    }
+
+    try {
+        for (let i = 0; i < total; i++) {
+            while (buffers[i] === null) {
+                if (fatal) throw fatal;
+                await sleep(120);
+            }
+            await writable.write(buffers[i]);
+            buffers[i] = null;
+            written++;
+        }
+        await Promise.all(workers);
+        await writable.close();
+        card.textContent = 'دانلود کامل شد ✔';
+        setTimeout(() => card.remove(), 4000);
+    } catch (e) {
+        try { await writable.abort(); } catch (e2) { /* ignore */ }
+        card.textContent = 'دانلود ناتمام ماند — دوباره تلاش کنید';
+        setTimeout(() => card.remove(), 6000);
+        console.error('resilientDownload:', e);
+    }
+}
+
+/**
  * Download a single scene as an image (no cart needed)
  */
 function downloadScene(sceneId) {
@@ -783,7 +917,7 @@ function downloadCart() {
     const ids = AppState.cart.map(encodeURIComponent).join(',');
     const url = `${API_BASE}/landsat/download-zip?scene_ids=${ids}`;
     showToast(`در حال آماده‌سازی ${toPersianNum(AppState.cart.length)} تصویر به صورت فایل فشرده...`, 'info');
-    return fetchAndDownload(url, 'shahrkavi_download.zip')
+    return resilientDownload(url, 'shahrkavi_download.zip')
         .then(() => showToast('دانلود آغاز شد', 'success'))
         .catch(error => showToast(error.message, 'error'));
 }
