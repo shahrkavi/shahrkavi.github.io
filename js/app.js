@@ -810,8 +810,11 @@ async function resilientDownload(url, filename) {
         return;
     }
 
-    const CHUNK = 4 * 1024 * 1024;
-    const WORKERS = 6;
+    // Small chunks: on shaped connections each request only gets a few tens
+    // of KB through before stalling, so small chunks + generous retries are
+    // what let the download grind through instead of failing.
+    const CHUNK = 256 * 1024;
+    const WORKERS = 8;
     const total = Math.ceil(size / CHUNK);
     const buffers = new Array(total).fill(null);
     const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -836,9 +839,9 @@ async function resilientDownload(url, filename) {
     async function fetchChunk(i) {
         const start = i * CHUNK;
         const end = Math.min(size - 1, start + CHUNK - 1);
-        for (let attempt = 1; attempt <= 10; attempt++) {
+        for (let attempt = 1; attempt <= 15; attempt++) {
             const controller = new AbortController();
-            const watchdog = setTimeout(() => controller.abort(), 20000);
+            const watchdog = setTimeout(() => controller.abort(), 30000);
             try {
                 const res = await fetch(url, {
                     headers: { Range: `bytes=${start}-${end}` },
@@ -852,9 +855,9 @@ async function resilientDownload(url, filename) {
                 return buf;
             } catch (e) {
                 clearTimeout(watchdog);
-                if (attempt >= 10) throw e;
+                if (attempt >= 15) throw e;
                 paint(`تلاش مجدد بخش ${i + 1} (${attempt})`);
-                await sleep(1200 * attempt);
+                await sleep(1000 + 400 * attempt);
             }
         }
     }
