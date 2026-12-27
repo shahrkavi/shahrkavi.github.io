@@ -187,6 +187,14 @@ curl http://127.0.0.1:8000/healthz
 The `shahrkavi.service` re-copy is required when the unit file changed:
 systemd runs the installed copy in `/etc/systemd/system/`, not the repo copy.
 
+**Cache busting:** every local JS/CSS reference carries a `?v=YYYYMMDD[letter]`
+query (in `index.html`, `processing.html`, and `front-page/index.html`). When a
+deploy changes any file under `js/`, `css/`, or `front-page/assets/`, bump the
+`?v=` value on **all** of those references in the same commit — a changed file
+under an unchanged URL is served stale from browser caches and is invisible to
+users. (Letter suffix, e.g. `20261227b`, for a second frontend deploy the same
+day.)
+
 The `fastapi/cache/` and `fastapi/downloads/` directories are runtime data and
 should not be removed during updates. Downloadable files are automatically
 expired after four hours.
