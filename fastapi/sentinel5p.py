@@ -6,10 +6,16 @@ offers each band's raw NetCDF on Microsoft's servers plus a georeferenced
 GeoTIFF; the process tab grids/merges/crops the selected bands through the
 queued job system onto the processing page.
 
+Granule selection: a pass may carry one full-orbit OFFL file per band or
+many short NRTI segments. The best processing mode wins (OFFL final
+quality first); for segmented granules only the segments covering the
+requested area are used, so live (recent) passes grid the right swath.
+
 Reading data: variables are pulled from the remote granules with GDAL
 ``/vsicurl`` range reads (sub-second per array on Linux) — the full-orbit
-OFFL files are 0.6-1 GB and are never downloaded wholesale. Windows dev
-boxes (no userfaultfd) fall back to streaming downloads automatically.
+files are 0.6-1 GB and are never downloaded wholesale. Where /vsicurl is
+unavailable (Windows dev kernels), a resumable streaming download with
+retries is used instead.
 
 Output contract for every produced raster: EPSG:4326 with a real affine
 transform, a nodata value, a band description, and at least one valid pixel
@@ -19,6 +25,7 @@ transform, a nodata value, a band description, and at least one valid pixel
 import re
 import tempfile
 import threading
+import time
 import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -79,12 +86,16 @@ CLOUD_VARIABLES = [
 # netCDF default fill for float32; also the output nodata value.
 NC_FILL = 9.969209968386869e36
 PASS_ID_RE = re.compile(r"^S5P_ORBIT_(\d+)_(\d{8})$")
+# OFFL/RPRO granules cover the whole orbit; NRTI arrives as short segments.
 MODE_RANK = {"OFFL": 3, "RPRO": 2, "NRTI": 1}
+FULL_ORBIT_RANK = 2
 
 _GEO_TIFF_SEMAPHORE = threading.Semaphore(2)
 _METRICS_CACHE: Dict[str, tuple] = {}
 _METRICS_CACHE_LOCK = threading.Lock()
 _METRICS_CACHE_MAX = 2000
+
+NET_ERR_MSG = "دریافت فایل از سرور مایکروسافت ناموفق بود (قطع اتصال)؛ لطفاً دوباره تلاش کنید"
 
 
 class ProcessRequest(BaseModel):
@@ -109,13 +120,29 @@ def _validate_bounds(north: float, south: float, east: float, west: float) -> No
         raise HTTPException(status_code=400, detail="محدوده جغرافیایی نامعتبر است")
 
 
+def _humanize_error(error: Exception) -> str:
+    """Turn raw transport exceptions into an actionable message."""
+    if isinstance(error, (RuntimeError, ValueError)):
+        return str(error)
+    text = str(error)
+    lowered = text.lower()
+    if ("incompleteread" in lowered or "connection broken" in lowered
+            or "chunkedencoding" in lowered or "connection reset" in lowered):
+        return NET_ERR_MSG
+    if "timed out" in lowered or "timeout" in lowered:
+        return "زمان اتصال به سرور مایکروسافت به پایان رسید؛ لطفاً دوباره تلاش کنید"
+    return "خطای غیرمنتظره در پردازش: " + text[:200]
+
+
 # === Remote granule reading ===
 
 class _GranuleReader:
     """Reads //PRODUCT variables of a remote NetCDF granule.
 
-    Primary path is GDAL ``/vsicurl`` range reads. If that is unavailable
-    (Windows dev kernels), fall back to one streaming download per granule.
+    Primary path is GDAL ``/vsicurl`` range reads (retried on transient
+    errors). Where that is unavailable or persistently failing, fall back
+    to a resumable streaming download (full-orbit files are ~0.7 GB, so the
+    download resumes from the last byte written after a broken connection).
     """
 
     def __init__(self, href: str, allow_download_fallback: bool = True):
@@ -123,6 +150,7 @@ class _GranuleReader:
         self.allow_fallback = allow_download_fallback
         self.mode = "vsicurl"
         self.tmp: Optional[Path] = None
+        self.read_error: Optional[Exception] = None
 
     def __enter__(self):
         return self
@@ -135,38 +163,78 @@ class _GranuleReader:
                 pass
         return False
 
+    # -- resumable download -------------------------------------------------
     def _download(self) -> None:
-        session = _get_http_session()
-        response = session.get(self.href, stream=True, timeout=(30, 1800))
-        response.raise_for_status()
-        fd, name = tempfile.mkstemp(suffix=".nc")
-        self.tmp = Path(name)
         import os
-        with os.fdopen(fd, "wb") as handle:
-            for chunk in response.iter_content(chunk_size=1 << 20):
-                if chunk:
-                    handle.write(chunk)
-        response.close()
-        self.mode = "download"
+        session = _get_http_session()
+        fd, name = tempfile.mkstemp(suffix=".nc")
+        os.close(fd)
+        self.tmp = Path(name)
+        offset = 0
+        last_error: Optional[Exception] = None
+        for attempt in range(5):
+            try:
+                headers = {"Range": f"bytes={offset}-"} if offset else {}
+                with session.get(self.href, stream=True, timeout=(60, 900),
+                                 headers=headers) as response:
+                    response.raise_for_status()
+                    # 206 = resumed where we left off; 200 = server ignored
+                    # the range -> restart from scratch.
+                    if offset and response.status_code != 206:
+                        offset = 0
+                    mode = "ab" if offset else "wb"
+                    with open(self.tmp, mode) as handle:
+                        for chunk in response.iter_content(chunk_size=1 << 20):
+                            if chunk:
+                                handle.write(chunk)
+                                offset += len(chunk)
+                self.mode = "download"
+                return
+            except (requests.RequestException, OSError) as exc:
+                last_error = exc
+                time.sleep(min(2 ** attempt, 20))
+        self.read_error = last_error
+        try:
+            if self.tmp:
+                self.tmp.unlink()
+        except OSError:
+            pass
+        self.tmp = None
+        raise RuntimeError(NET_ERR_MSG)
+
+    # -- reads --------------------------------------------------------------
+    @staticmethod
+    def _read_uri(uri: str) -> np.ndarray:
+        with rasterio.open(uri) as ds:
+            return ds.read(1)
 
     def read(self, sub: str) -> Optional[np.ndarray]:
         """Read a variable by its path below //PRODUCT (None if absent)."""
-        for attempt in range(2):
-            try:
-                if self.mode == "vsicurl":
+        if self.mode != "download":
+            last: Optional[Exception] = None
+            for attempt in range(3):
+                try:
                     uri = f'netcdf:"/vsicurl/{self.href}"://PRODUCT/{sub}'
                     with rasterio.Env(**VSICURL_ENV):
-                        with rasterio.open(uri) as ds:
-                            return ds.read(1)
-                uri = f'netcdf:"{self.tmp}"://PRODUCT/{sub}'
-                with rasterio.open(uri) as ds:
-                    return ds.read(1)
-            except Exception:
-                if attempt == 0 and self.mode == "vsicurl" and self.allow_fallback:
-                    self._download()
-                    continue
+                        return self._read_uri(uri)
+                except Exception as exc:  # rasterio raises many types
+                    last = exc
+                    if attempt < 2:
+                        time.sleep(1 + attempt)
+            if not self.allow_fallback:
+                self.read_error = last
                 return None
-        return None
+            try:
+                self._download()
+            except Exception as exc:
+                self.read_error = exc
+                return None
+        try:
+            uri = f'netcdf:"{self.tmp}"://PRODUCT/{sub}'
+            return self._read_uri(uri)
+        except Exception as exc:
+            self.read_error = exc
+            return None
 
 
 def _valid_mask(data: Optional[np.ndarray]) -> Optional[np.ndarray]:
@@ -176,11 +244,18 @@ def _valid_mask(data: Optional[np.ndarray]) -> Optional[np.ndarray]:
     return np.isfinite(arr) & (np.abs(arr) < 1e30)
 
 
+def _bbox_intersects(bbox, bounds: Tuple[float, float, float, float]) -> bool:
+    if not bbox or len(bbox) != 4:
+        return True  # unknown footprint -> keep
+    west, south, east, north = bounds
+    return not (bbox[2] < west or bbox[0] > east or bbox[3] < south or bbox[1] > north)
+
+
 def _pass_metrics(href: str, bounds: Tuple[float, float, float, float]) -> Tuple[Optional[float], Optional[float]]:
     """(cloud fraction %, valid-data coverage %) of a granule over the AOI.
 
     Both are None when the granule cannot be read (fail open: the row is kept
-    and unfiltered). Coverage is None when no pixels fall inside the AOI.
+    and unfiltered). Coverage is 0.0 when no pixels fall inside the AOI.
     """
     cache_key = f"{href}|{bounds[0]:.2f},{bounds[1]:.2f},{bounds[2]:.2f},{bounds[3]:.2f}"
     with _METRICS_CACHE_LOCK:
@@ -229,9 +304,15 @@ def _pass_metrics(href: str, bounds: Tuple[float, float, float, float]) -> Tuple
 
 
 # === Pass model ===
-# A "pass" is one orbit crossing: all gas granules of the same orbit and day,
-# one per band. When several processing modes exist for a band the best one
-# wins (OFFL final quality first).
+# A "pass" is one orbit crossing: the gas granules of the same orbit and day.
+# Recent passes arrive as many short NRTI segments per band; final processing
+# (OFFL/RPRO) replaces them with one full-orbit file per band. All candidates
+# are kept and the right ones for an area are chosen at use time.
+
+def _mode_rank(item: dict) -> int:
+    props = item.get("properties") or {}
+    return MODE_RANK.get(str(props.get("s5p:processing_mode", "NRTI")), 1)
+
 
 def _group_passes(items: List[dict]) -> List[dict]:
     passes: Dict[str, dict] = {}
@@ -251,11 +332,9 @@ def _group_passes(items: List[dict]) -> List[dict]:
             "start_datetime": start, "end_datetime": props.get("end_datetime") or start,
             "granules": {}, "bbox": None,
         })
-        mode = str(props.get("s5p:processing_mode", "NRTI"))
-        current = entry["granules"].get(product)
-        if current is None or MODE_RANK.get(mode, 0) > MODE_RANK.get(
-                str((current.get("properties") or {}).get("s5p:processing_mode", "NRTI")), 0):
-            entry["granules"][product] = item
+        candidates = entry["granules"].setdefault(product, [])
+        if not any(c.get("id") == item.get("id") for c in candidates):
+            candidates.append(item)
         bbox = item.get("bbox")
         if bbox and len(bbox) == 4:
             if entry["bbox"] is None:
@@ -266,6 +345,23 @@ def _group_passes(items: List[dict]) -> List[dict]:
                                  max(b[2], bbox[2]), max(b[3], bbox[3])]
         entry["end_datetime"] = max(entry["end_datetime"], props.get("end_datetime") or start)
     return sorted(passes.values(), key=lambda p: p["start_datetime"], reverse=True)
+
+
+def _select_granules(entry: dict, band: str,
+                     bounds: Optional[Tuple[float, float, float, float]] = None) -> List[dict]:
+    """Granules of a band to use for an area: best mode wins; for segmented
+    (NRTI) granules only the segments covering the area are returned."""
+    items = entry["granules"].get(band) or []
+    if not items:
+        return []
+    top_rank = max(_mode_rank(item) for item in items)
+    top = [item for item in items if _mode_rank(item) == top_rank]
+    if top_rank >= FULL_ORBIT_RANK:
+        return top[:1]  # one full-orbit file covers the whole pass
+    if bounds:
+        hits = [item for item in top if _bbox_intersects(item.get("bbox"), bounds)]
+        return hits or top
+    return top
 
 
 def _resolve_pass(pass_id: str) -> dict:
@@ -300,14 +396,16 @@ def _pass_scene(entry: dict, bounds: Tuple[float, float, float, float],
     lat = (bbox[1] + bbox[3]) / 2 if len(bbox) == 4 else 0
 
     footprint = []
-    for item in entry["granules"].values():
-        geom = item.get("geometry") or {}
-        coords = geom.get("coordinates") or [[]]
-        if coords:
-            ring = coords[0][0] if geom.get("type") == "MultiPolygon" else coords[0]
-            for coord in ring or []:
-                if len(coord) >= 2:
-                    footprint.append({"lat": coord[1], "lng": coord[0]})
+    for candidates in entry["granules"].values():
+        for item in candidates:
+            geom = item.get("geometry") or {}
+            coords = geom.get("coordinates") or [[]]
+            if coords:
+                ring = coords[0][0] if geom.get("type") == "MultiPolygon" else coords[0]
+                for coord in ring or []:
+                    if len(coord) >= 2:
+                        footprint.append({"lat": coord[1], "lng": coord[0]})
+            break
         if footprint:
             break
 
@@ -349,8 +447,9 @@ def _grid_variable(entries: List[Tuple[str, str]],  # (href, band) granules
                    bounds: Tuple[float, float, float, float]) -> Optional[Tuple[np.ndarray, "rasterio.Affine", int]]:
     """Grid the main variable of the given granules onto an EPSG:4326 grid.
 
-    ``entries`` is a list of (href, band); the first variable with data wins
-    per band. Returns (grid, transform, valid_count) or None.
+    Returns (grid, transform, valid_count), or None when the data is validly
+    read but holds nothing over the area. Raises RuntimeError when nothing
+    could be READ at all (network), so that is never mistaken for empty data.
     """
     west, south, east, north = bounds
     res = max(0.01, max(east - west, north - south) / 1000)
@@ -360,13 +459,17 @@ def _grid_variable(entries: List[Tuple[str, str]],  # (href, band) granules
 
     sums = np.zeros((height, width), dtype="float64")
     counts = np.zeros((height, width), dtype="uint32")
+    read_ok = 0
+    read_failed = 0
 
     for href, band in entries:
         with _GranuleReader(href) as reader:
             lat = reader.read("latitude")
             lon = reader.read("longitude")
             if lat is None or lon is None:
+                read_failed += 1
                 continue
+            read_ok += 1
             rows = ((north - lat) / res).astype("int64")
             cols = ((lon - west) / res).astype("int64")
             inside = (rows >= 0) & (rows < height) & (cols >= 0) & (cols < width)
@@ -385,6 +488,8 @@ def _grid_variable(entries: List[Tuple[str, str]],  # (href, band) granules
 
     valid_count = int((counts > 0).sum())
     if valid_count == 0:
+        if read_ok == 0 and read_failed > 0:
+            raise RuntimeError(NET_ERR_MSG)
         return None
     out = np.full((height, width), NC_FILL, dtype="float32")
     has = counts > 0
@@ -433,9 +538,9 @@ def search_s5p(
     # AOI are dropped, cloudy passes are filtered by the cloud slider.
     def metric(entry):
         for band in ("no2", "hcho", "so2", "o3", "co", "ch4"):
-            item = entry["granules"].get(band)
-            if item is not None:
-                href = (item.get("assets") or {}).get(band, {}).get("href")
+            candidates = _select_granules(entry, band, (west, south, east, north))
+            if candidates:
+                href = (candidates[0].get("assets") or {}).get(band, {}).get("href")
                 if href:
                     return entry, _pass_metrics(href, (west, south, east, north))
         return entry, (None, None)
@@ -459,28 +564,46 @@ def search_s5p(
 
 
 @router.get("/download-links")
-def download_links(scene_id: str = Query(...)):
-    """Raw NetCDF + georeferenced GeoTIFF links for each band of a pass."""
+def download_links(
+    scene_id: str = Query(...),
+    north: Optional[float] = Query(None), south: Optional[float] = Query(None),
+    east: Optional[float] = Query(None), west: Optional[float] = Query(None),
+):
+    """Raw NetCDF + georeferenced GeoTIFF links for each band of a pass.
+
+    When the search bounds are given, only the raw segments covering the
+    area are listed for segmented (NRTI) granules.
+    """
     entry = _resolve_pass(scene_id)
+    bounds = None
+    if None not in (north, south, east, west):
+        _validate_bounds(north, south, east, west)
+        bounds = (west, south, east, north)
+
     links = []
-    for band, item in sorted(entry["granules"].items(), key=lambda kv: S5P_BANDS.index(kv[0])):
-        href = (item.get("assets") or {}).get(band, {}).get("href")
-        if not href:
-            continue
-        filename = str(href).split("/")[-1].split("?")[0]
-        label = BAND_LABELS.get(band, band)
-        links.append({
-            "band": band,
-            "label": f"{label} — NetCDF خام",
-            "url": sign_asset_url(href),
-            "filename": filename,
-        })
-        links.append({
-            "band": band,
-            "label": f"{label} — GeoTIFF ژئومرجع‌شده",
-            "url": f"/s5p/geotiff?scene_id={scene_id}&band={band}",
-            "filename": f"S5P_{band}_{scene_id}.tif",
-        })
+    for band in sorted(entry["granules"], key=S5P_BANDS.index):
+        for item in _select_granules(entry, band, bounds):
+            href = (item.get("assets") or {}).get(band, {}).get("href")
+            if not href:
+                continue
+            filename = str(href).split("/")[-1].split("?")[0]
+            label = BAND_LABELS.get(band, band)
+            links.append({
+                "band": band,
+                "label": f"{label} — NetCDF خام",
+                "url": sign_asset_url(href),
+                "filename": filename,
+            })
+        if entry["granules"].get(band):
+            geo_params = f"scene_id={scene_id}&band={band}"
+            if bounds:
+                geo_params += f"&north={north}&south={south}&east={east}&west={west}"
+            links.append({
+                "band": band,
+                "label": f"{BAND_LABELS.get(band, band)} — GeoTIFF ژئومرجع‌شده",
+                "url": f"/s5p/geotiff?{geo_params}",
+                "filename": f"S5P_{band}_{scene_id}.tif",
+            })
     if not links:
         raise HTTPException(status_code=404, detail="فایلی برای دانلود یافت نشد")
     return JSONResponse(content={
@@ -503,18 +626,24 @@ def download_geotiff(
     if band not in S5P_BANDS:
         raise HTTPException(status_code=400, detail="باند Sentinel-5P نامعتبر است")
     entry = _resolve_pass(scene_id)
-    item = entry["granules"].get(band)
-    href = (item.get("assets") or {}).get(band, {}).get("href") if item else None
-    if not href:
-        raise HTTPException(status_code=404, detail="فایل این باند یافت نشد")
 
     bounds = None
     if None not in (north, south, east, west):
         _validate_bounds(north, south, east, west)
         bounds = (west, south, east, north)
-    else:
-        bbox = entry["bbox"] or item.get("bbox") or [-180, -90, 180, 90]
-        bounds = (bbox[0], bbox[1], bbox[2], bbox[3])
+    granules = _select_granules(entry, band, bounds)
+    if not granules:
+        raise HTTPException(status_code=404, detail="فایل این باند یافت نشد")
+
+    if bounds is None:
+        west = min(item["bbox"][0] for item in granules if item.get("bbox"))
+        south = min(item["bbox"][1] for item in granules if item.get("bbox"))
+        east = max(item["bbox"][2] for item in granules if item.get("bbox"))
+        north = max(item["bbox"][3] for item in granules if item.get("bbox"))
+        bounds = (west, south, east, north)
+
+    entries = [((item.get("assets") or {}).get(band, {}).get("href"), band)
+               for item in granules if (item.get("assets") or {}).get(band, {}).get("href")]
 
     cache_name = (f"s5p_{scene_id}_{band}_"
                   + "_".join(f"{value:.2f}" for value in bounds)
@@ -525,7 +654,10 @@ def download_geotiff(
     if not acquired:
         raise HTTPException(status_code=503, detail="صف ساخت GeoTIFF شلوغ است؛ لطفاً کمی بعد تلاش کنید")
     try:
-        result = _grid_variable([(href, band)], bounds)
+        try:
+            result = _grid_variable(entries, bounds)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
         if result is None:
             raise HTTPException(
                 status_code=404,
@@ -609,75 +741,81 @@ def _run_job(job_id: str, payload: dict) -> None:
     JOBS.update_job(job_id, status="running",
                     started_at=datetime.utcnow().isoformat(), progress=5,
                     message="در حال دریافت اطلاعات صحنه‌ها...")
-    entries = [_resolve_pass(scene_id) for scene_id in scene_ids]
-
-    if bounds:
-        crop = (bounds["west"], bounds["south"], bounds["east"], bounds["north"])
-    else:
-        west = min(e["bbox"][0] for e in entries if e["bbox"])
-        south = min(e["bbox"][1] for e in entries if e["bbox"])
-        east = max(e["bbox"][2] for e in entries if e["bbox"])
-        north = max(e["bbox"][3] for e in entries if e["bbox"])
-        crop = (west, south, east, north)
-
-    generated: List[Path] = []
-    empty_bands: List[str] = []
     try:
-        outputs: List[Tuple[str, Path]] = []
-        for index, band in enumerate(bands, start=1):
-            JOBS.update_job(job_id, progress=5 + int(85 * (index - 1) / len(bands)),
-                            message=f"در حال شبکه‌بندی و ادغام باند {BAND_LABELS.get(band, band)}...")
-            granules = []
-            for entry in entries:
-                item = entry["granules"].get(band)
-                href = (item.get("assets") or {}).get(band, {}).get("href") if item else None
-                if href:
-                    granules.append((href, band))
-            if not granules:
-                empty_bands.append(band)
-                continue
-            result = _grid_variable(granules, crop)
-            if result is None:
-                empty_bands.append(band)
-                continue
-            grid, transform, valid = result
-            filename = f"S5P_{band}_{uuid.uuid4().hex[:8]}.tif"
-            tif_path = _write_grid(DOWNLOAD_DIR / filename, grid, transform, band)
-            generated.append(tif_path)
-            outputs.append((f"S5P_{band}.tif", tif_path))
+        entries = [_resolve_pass(scene_id) for scene_id in scene_ids]
 
-        if not outputs:
-            raise RuntimeError(
-                "داده معتبری در محدوده انتخابی یافت نشد؛ "
-                "صحنه‌های دیگری را انتخاب کنید یا محدوده را تغییر دهید"
-            )
-
-        if len(outputs) == 1:
-            download_name = outputs[0][1].name
+        if bounds:
+            crop = (bounds["west"], bounds["south"], bounds["east"], bounds["north"])
         else:
-            zip_name = f"s5p_{uuid.uuid4().hex[:8]}.zip"
-            zip_path = DOWNLOAD_DIR / zip_name
-            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
-                for arcname, tif_path in outputs:
-                    archive.write(tif_path, arcname)
-            generated.append(zip_path)
-            download_name = zip_name
+            west = min(e["bbox"][0] for e in entries if e["bbox"])
+            south = min(e["bbox"][1] for e in entries if e["bbox"])
+            east = max(e["bbox"][2] for e in entries if e["bbox"])
+            north = max(e["bbox"][3] for e in entries if e["bbox"])
+            crop = (west, south, east, north)
 
-        message = "فایل رستر آماده دانلود است (EPSG:4326)"
-        if empty_bands:
-            message += " — بدون داده در این محدوده: " + "، ".join(
-                BAND_LABELS.get(b, b) for b in empty_bands)
-        JOBS.update_job(job_id, status="success", progress=100,
-                        finished_at=datetime.utcnow().isoformat(),
-                        download_url=f"/s5p/file-download?path={download_name}",
-                        message=message)
+        generated: List[Path] = []
+        empty_bands: List[str] = []
+        try:
+            outputs: List[Tuple[str, Path]] = []
+            for index, band in enumerate(bands, start=1):
+                JOBS.update_job(job_id, progress=5 + int(85 * (index - 1) / len(bands)),
+                                message=f"در حال شبکه‌بندی و ادغام باند {BAND_LABELS.get(band, band)}...")
+                granules = []
+                for entry in entries:
+                    for item in _select_granules(entry, band, crop):
+                        href = (item.get("assets") or {}).get(band, {}).get("href")
+                        if href:
+                            granules.append((href, band))
+                if not granules:
+                    empty_bands.append(band)
+                    continue
+                result = _grid_variable(granules, crop)
+                if result is None:
+                    empty_bands.append(band)
+                    continue
+                grid, transform, valid = result
+                filename = f"S5P_{band}_{uuid.uuid4().hex[:8]}.tif"
+                tif_path = _write_grid(DOWNLOAD_DIR / filename, grid, transform, band)
+                generated.append(tif_path)
+                outputs.append((f"S5P_{band}.tif", tif_path))
+
+            if not outputs:
+                raise RuntimeError(
+                    "داده معتبری در محدوده انتخابی یافت نشد؛ "
+                    "صحنه‌های دیگری را انتخاب کنید یا محدوده را تغییر دهید"
+                )
+
+            if len(outputs) == 1:
+                download_name = outputs[0][1].name
+            else:
+                zip_name = f"s5p_{uuid.uuid4().hex[:8]}.zip"
+                zip_path = DOWNLOAD_DIR / zip_name
+                with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
+                    for arcname, tif_path in outputs:
+                        archive.write(tif_path, arcname)
+                generated.append(zip_path)
+                download_name = zip_name
+
+            message = "فایل رستر آماده دانلود است (EPSG:4326)"
+            if empty_bands:
+                message += " — بدون داده در این محدوده: " + "، ".join(
+                    BAND_LABELS.get(b, b) for b in empty_bands)
+            JOBS.update_job(job_id, status="success", progress=100,
+                            finished_at=datetime.utcnow().isoformat(),
+                            download_url=f"/s5p/file-download?path={download_name}",
+                            message=message)
+        except Exception as error:
+            JOBS.update_job(job_id, status="failed",
+                            finished_at=datetime.utcnow().isoformat(),
+                            error=_humanize_error(error))
+        finally:
+            for path in generated[:-1]:
+                try:
+                    if path.exists():
+                        path.unlink()
+                except OSError:
+                    pass
     except Exception as error:
         JOBS.update_job(job_id, status="failed",
-                        finished_at=datetime.utcnow().isoformat(), error=str(error))
-    finally:
-        for path in generated[:-1]:
-            try:
-                if path.exists():
-                    path.unlink()
-            except OSError:
-                pass
+                        finished_at=datetime.utcnow().isoformat(),
+                        error=_humanize_error(error))
