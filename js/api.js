@@ -228,7 +228,10 @@ const ApiService = (() => {
                     throw new Error(`Server error: ${response.status}`);
                 }
 
-                const data = await response.json();
+                const data = await response.json().catch(() => null);
+                if (!data) {
+                    throw new Error(`پاسخ نامعتبر از سرور (${response.status})؛ لطفاً دوباره تلاش کنید`);
+                }
                 resolve(data);
             } catch (error) {
                 console.error('Search error:', error);
@@ -591,10 +594,13 @@ const ApiService = (() => {
         });
         if (criteria.ghsYears?.length) params.set('years', criteria.ghsYears.join(','));
         return fetch(`${API_BASE}/ghs/search?${params}`)
-            .then(response => response.json().then(data => {
-                if (!response.ok) throw new Error(data.detail || 'خطا در جستجوی GHS');
+            .then(async response => {
+                const data = await response.json().catch(() => null);
+                if (!data || !response.ok) {
+                    throw new Error((data && data.detail) || `پاسخ نامعتبر از سرور (${response.status})؛ لطفاً دوباره تلاش کنید`);
+                }
                 return data;
-            }));
+            });
     }
 
     function searchPcRaster(criteria) {
@@ -608,10 +614,13 @@ const ApiService = (() => {
             params.set('layers', criteria.jrcLayers.join(','));
         }
         return fetch(`${API_BASE}/pc-raster/${dataset}/search?${params}`)
-            .then(response => response.json().then(data => {
-                if (!response.ok) throw new Error(data.detail || 'خطا در جستجوی رستر');
+            .then(async response => {
+                const data = await response.json().catch(() => null);
+                if (!data || !response.ok) {
+                    throw new Error((data && data.detail) || `پاسخ نامعتبر از سرور (${response.status})؛ لطفاً دوباره تلاش کنید`);
+                }
                 return data;
-            }));
+            });
     }
 
     function searchS5p(criteria) {
@@ -621,10 +630,13 @@ const ApiService = (() => {
             cloudMax: criteria.cloudMax !== undefined ? criteria.cloudMax : 100,
         });
         return fetch(`${API_BASE}/s5p/search?${params}`)
-            .then(response => response.json().then(data => {
-                if (!response.ok) throw new Error(data.detail || 'خطا در جستجوی Sentinel-5P');
+            .then(async response => {
+                const data = await response.json().catch(() => null);
+                if (!data || !response.ok) {
+                    throw new Error((data && data.detail) || `پاسخ نامعتبر از سرور (${response.status})؛ لطفاً دوباره تلاش کنید`);
+                }
                 return data;
-            }));
+            });
     }
 
     function trafficGeometry(criteria) {
