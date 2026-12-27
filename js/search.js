@@ -24,6 +24,29 @@ const SearchModule = (() => {
     // Datasets whose imagery availability can be highlighted on the calendar
     const AVAILABLE_DATASETS = new Set(['L4', 'L5', 'L7', 'L8', 'L9', 'S2', 'S1', 'MOD', 'MYD', 'GEH', 'ESRI_WB']);
     let ghsYears = [];
+    const WORLDCOVER_YEAR_OPTIONS = [
+        { value: 2020, label: '۲۰۲۰ (v100)' },
+        { value: 2021, label: '۲۰۲۱ (v200)' },
+    ];
+    const JRC_LAYER_OPTIONS = [
+        { value: 'occurrence', label: 'فراوانی آب (Occurrence)' },
+        { value: 'recurrence', label: 'بازگشت آب (Recurrence)' },
+        { value: 'seasonality', label: 'فصلی بودن (Seasonality)' },
+        { value: 'change', label: 'شدت تغییر (Change)' },
+        { value: 'extent', label: 'حداکثر گستره آب (Max Extent)' },
+        { value: 'transitions', label: 'گذارها (Transitions)' },
+    ];
+    const S5P_PRODUCT_OPTIONS = [
+        { value: 'no2', label: 'دی‌اکسید نیتروژن (NO₂)' },
+        { value: 'so2', label: 'دی‌اکسید گوگرد (SO₂)' },
+        { value: 'o3', label: 'ازن کل (O₃)' },
+        { value: 'o3-tcl', label: 'ازن تروپوسفری (O₃ TCL)' },
+        { value: 'co', label: 'مونوکسید کربن (CO)' },
+        { value: 'hcho', label: 'فرمالدهید (HCHO)' },
+        { value: 'ch4', label: 'متان (CH₄)' },
+        { value: 'cloud', label: 'ابر (Cloud Fraction)' },
+        { value: 'aer-ai', label: 'شاخص اروسول (Aerosol Index)' },
+    ];
 
     // Approximate ground resolution (m/px) of web-mercator tiles by zoom level
     const GEH_ZOOM_RESOLUTIONS = {
@@ -180,6 +203,7 @@ const SearchModule = (() => {
             today.toISOString().split('T')[0]
         );
         setHistoricalDateControls(isHistoricalDataset());
+        renderStaticRasterSelectors();
 
         console.log('Search module initialized');
     }
@@ -197,6 +221,23 @@ const SearchModule = (() => {
         if (!container) return;
         const selected = new Set(AppState.searchCriteria.ghsYears || ghsYears);
         container.innerHTML = ghsYears.map(year => `<div class="col-4 col-sm-3"><label class="form-check small"><input class="form-check-input ghs-year-checkbox" type="checkbox" value="${year}" ${selected.has(year) ? 'checked' : ''}> <span>${toPersianNum(year)}</span></label></div>`).join('');
+    }
+
+    function renderStaticRasterSelectors() {
+        const wc = document.getElementById('worldcoverYearOptions');
+        if (wc && !wc.children.length) {
+            const selected = new Set(AppState.searchCriteria.worldcoverYears || [2020, 2021]);
+            wc.innerHTML = WORLDCOVER_YEAR_OPTIONS.map(option => `<div class="col-6"><label class="form-check small"><input class="form-check-input wc-year-checkbox" type="checkbox" value="${option.value}" ${selected.has(option.value) ? 'checked' : ''}> <span>${option.label}</span></label></div>`).join('');
+        }
+        const jrc = document.getElementById('jrcLayerOptions');
+        if (jrc && !jrc.children.length) {
+            const selected = new Set(AppState.searchCriteria.jrcLayers || JRC_LAYER_OPTIONS.map(o => o.value));
+            jrc.innerHTML = JRC_LAYER_OPTIONS.map(option => `<div class="col-6"><label class="form-check small"><input class="form-check-input jrc-layer-checkbox" type="checkbox" value="${option.value}" ${selected.has(option.value) ? 'checked' : ''}> <span>${option.label}</span></label></div>`).join('');
+        }
+        const s5p = document.getElementById('s5pProduct');
+        if (s5p && !s5p.options.length) {
+            s5p.innerHTML = S5P_PRODUCT_OPTIONS.map(option => `<option value="${option.value}">${option.label}</option>`).join('');
+        }
     }
 
     async function loadRegionFile(input) {
@@ -445,6 +486,10 @@ const SearchModule = (() => {
             dataset: AppState.searchCriteria.dataset,
             bands: AppState.searchCriteria.bands || [],
             ghsYears: [...document.querySelectorAll('.ghs-year-checkbox:checked')].map(input => Number(input.value)),
+            worldcoverYears: [...document.querySelectorAll('.wc-year-checkbox:checked')].map(input => Number(input.value)),
+            jrcLayers: [...document.querySelectorAll('.jrc-layer-checkbox:checked')].map(input => input.value),
+            s5pProduct: document.getElementById('s5pProduct')?.value || 'no2',
+            s5pMode: document.getElementById('s5pMode')?.value || 'all',
             minmagnitude: parseOptionalNumber('eqMinMagnitude'), maxmagnitude: parseOptionalNumber('eqMaxMagnitude'),
             mindepth: parseOptionalNumber('eqMinDepth'), maxdepth: parseOptionalNumber('eqMaxDepth'),
             alertlevel: document.getElementById('eqAlertLevel')?.value || '',
@@ -470,6 +515,9 @@ const SearchModule = (() => {
         const isTraffic = criteria.dataset === 'TRAFFIC_COUNTER';
         const isGhs = criteria.dataset?.startsWith('GHS_');
         const isGeh = criteria.dataset === 'GEH' || criteria.dataset === 'ESRI_WB';
+        const isWorldcover = criteria.dataset === 'WORLDCOVER';
+        const isJrc = criteria.dataset === 'JRC_GSW';
+        const isS5p = criteria.dataset === 'S5P';
 
         if (isGeh) {
             const selectedRange = getHistoricalDateRange();
@@ -525,6 +573,32 @@ const SearchModule = (() => {
             criteria.cloudMax = null;
             if (!criteria.ghsYears.length) {
                 showToast('حداقل یک سال GHS را انتخاب کنید', 'warning');
+                return;
+            }
+        } else if (isWorldcover) {
+            criteria.dateFrom = null;
+            criteria.dateTo = null;
+            criteria.cloudMax = null;
+            if (!criteria.worldcoverYears.length) {
+                showToast('حداقل یک سال WorldCover را انتخاب کنید', 'warning');
+                return;
+            }
+        } else if (isJrc) {
+            criteria.dateFrom = null;
+            criteria.dateTo = null;
+            criteria.cloudMax = null;
+            if (!criteria.jrcLayers.length) {
+                showToast('حداقل یک لایه JRC GSW را انتخاب کنید', 'warning');
+                return;
+            }
+        } else if (isS5p) {
+            criteria.cloudMax = null;
+            if (!criteria.dateFrom || !criteria.dateTo) {
+                showToast('برای جستجوی Sentinel-5P، بازه زمانی الزامی است', 'warning');
+                return;
+            }
+            if (criteria.dateFrom > criteria.dateTo) {
+                showToast('تاریخ شروع باید قبل از تاریخ پایان باشد', 'error');
                 return;
             }
         } else if (isWeather) {
@@ -612,6 +686,8 @@ const SearchModule = (() => {
                     AppState.trafficInfo = criteria.dataset === 'TRAFFIC_COUNTER' ? { ...response, resolution: criteria.resolution } : null;
                     AppState.demInfo = response.dem || null;
                     AppState.ghsInfo = response.ghs || null;
+                    AppState.pcRasterInfo = response.pc_raster || null;
+                    AppState.s5pInfo = response.s5p || null;
                     AppState.gehInfo = response.geh || null;
                     AppState.gehResults = response.data || [];
 
@@ -634,6 +710,18 @@ const SearchModule = (() => {
                     }
                     if (isGhs && criteria.ghsYears?.length) {
                         params.push({ label: 'سال‌های GHS', value: criteria.ghsYears.map(toPersianNum).join('، ') });
+                    }
+                    if (isWorldcover && criteria.worldcoverYears?.length) {
+                        params.push({ label: 'سال‌های WorldCover', value: criteria.worldcoverYears.map(toPersianNum).join('، ') });
+                    }
+                    if (isJrc && criteria.jrcLayers?.length) {
+                        params.push({ label: 'لایه‌های JRC GSW', value: criteria.jrcLayers.join('، ') });
+                    }
+                    if (isS5p) {
+                        params.push({ label: 'محصول Sentinel-5P', value: criteria.s5pProduct.toUpperCase() });
+                        if (criteria.s5pMode && criteria.s5pMode !== 'all') {
+                            params.push({ label: 'حالت پردازش', value: criteria.s5pMode });
+                        }
                     }
                     if (isOsm && criteria.tags) {
                         params.push({ label: 'تگها', value: criteria.tags.map(t => `${t.key}${t.value ? '=' + t.value : ''}${t.any ? ' (هر مقدار)' : ''}`).join(', ') });

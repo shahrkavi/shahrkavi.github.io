@@ -25,6 +25,9 @@ const DatasetsModule = (() => {
         { id: 'GHS_POP', name: 'Global Human Settlement (GHS)', info: 'POP | جمعیت | ۱۰۰ متر | ۱۹۷۵ تا ۲۰۳۰', category: 'GHS' },
         { id: 'GHS_BUILT', name: 'Global Human Settlement (GHS)', info: 'BUILT | سطح ساخته‌شده | ۱۰۰ متر | ۱۹۷۵ تا ۲۰۳۰', category: 'GHS' },
         { id: 'GHS_BUILT_V', name: 'Global Human Settlement (GHS)', info: 'BUILT_V | حجم ساخته‌شده | ۱۰۰ متر | ۱۹۷۵ تا ۲۰۳۰', category: 'GHS' },
+        { id: 'WORLDCOVER', name: 'ESA WorldCover', info: 'پوشش زمین | ۱۰ متر | ۲۰۲۰ و ۲۰۲۱', category: 'LandCover' },
+        { id: 'JRC_GSW', name: 'JRC Global Surface Water', info: 'آب سطحی | فراوانی، فصلی بودن، تغییرات | ۱۹۸۴ تا ۲۰۲۰', category: 'LandCover' },
+        { id: 'S5P', name: 'Sentinel-5P L2', info: 'TROPOMI | ترکیبات جوی (NO₂، SO₂، O₃، ...) | ۲۰۱۸ تا اکنون', category: 'Sentinel' },
         { id: 'OSM', name: 'OpenStreetMap', info: 'دادههای برداری | منطقه انتخابی', category: 'OSM' },
         { id: 'OVT', name: 'ساختمانهای Overture Maps', info: 'فوتپرینت ساختمانها | ارتفاع | کل جهان | جستجوی اول چند دقیقه', category: 'OSM' },
         { id: 'WTH', name: 'ایستگاههای هواشناسی', info: 'داده‌های روزانه | ایستگاه‌های منطقه انتخابی', category: 'هواشناسی' },
@@ -46,6 +49,7 @@ const DatasetsModule = (() => {
         MODIS: { label: 'مودیس', icon: 'bi-circle-half' },
         DEMs: { label: 'مدل‌های ارتفاعی', icon: 'bi-layers' },
         GHS: { label: 'Global Human Settlement', icon: 'bi-buildings' },
+        LandCover: { label: 'پوشش زمین و آب', icon: 'bi-map' },
         HistSatellite: { label: 'تصاویر ماهواره‌ای تاریخی', icon: 'bi-clock-history' },
         OSM: { label: 'داده‌های برداری', icon: 'bi-signpost-2' },
         هواشناسی: { label: 'هواشناسی', icon: 'bi-cloud-sun' },
@@ -72,6 +76,9 @@ const DatasetsModule = (() => {
         'GHS_POP': ['pop'],
         'GHS_BUILT': ['built'],
         'GHS_BUILT_V': ['built_v'],
+        'WORLDCOVER': ['map'],
+        'JRC_GSW': ['occurrence', 'recurrence', 'seasonality', 'change', 'extent', 'transitions'],
+        'S5P': ['no2', 'so2', 'o3', 'o3-tcl', 'co', 'hcho', 'ch4', 'cloud', 'aer-ai'],
         'OSM': [],
         'OVT': [],
         'WTH': [],
@@ -115,6 +122,22 @@ const DatasetsModule = (() => {
         'ndsi': 'شاخص برف (NDSI)',
         'lai': 'شاخص سطح برگ (LAI)',
         'fpar': 'کسر تابش فتوسنتزی (FPAR)',
+        'map': 'پوشش زمین (Land Cover)',
+        'occurrence': 'فراوانی آب (Occurrence)',
+        'recurrence': 'بازگشت آب (Recurrence)',
+        'seasonality': 'فصلی بودن (Seasonality)',
+        'change': 'شدت تغییر (Change)',
+        'extent': 'حداکثر گستره آب (Max Extent)',
+        'transitions': 'گذارها (Transitions)',
+        'no2': 'دی‌اکسید نیتروژن (NO₂)',
+        'so2': 'دی‌اکسید گوگرد (SO₂)',
+        'o3': 'ازن کل (O₃)',
+        'o3-tcl': 'ازن تروپوسفری (O₃ TCL)',
+        'co': 'مونوکسید کربن (CO)',
+        'hcho': 'فرمالدهید (HCHO)',
+        'ch4': 'متان (CH₄)',
+        'cloud': 'ابر (Cloud Fraction)',
+        'aer-ai': 'شاخص اروسول (Aerosol Index)',
     };
 
     let openCategoryId = null;
@@ -188,6 +211,12 @@ const DatasetsModule = (() => {
                             { id: 'GHS_BUILT', name: 'BUILT', info: 'سطح ساخته‌شده | ۱۰۰ متر | ۱۹۷۵ تا ۲۰۳۰' },
                             { id: 'GHS_BUILT_V', name: 'BUILT_V', info: 'حجم ساخته‌شده | ۱۰۰ متر | ۱۹۷۵ تا ۲۰۳۰' },
                         ],
+                    },
+                    {
+                        id: 'sub-landcover',
+                        name: 'پوشش زمین و آب',
+                        categoryIcon: 'bi-map',
+                        children: datasetChildren('LandCover'),
                     },
                 ],
                 subcategories: true,
@@ -465,6 +494,9 @@ const DatasetsModule = (() => {
         const ghsSection = document.getElementById('ghsYearSection');
         const gehSection = document.getElementById('gehSection');
         const trafficResSection = document.getElementById('trafficResolutionSection');
+        const s5pSection = document.getElementById('s5pProductSection');
+        const worldcoverSection = document.getElementById('worldcoverYearSection');
+        const jrcLayerSection = document.getElementById('jrcLayerSection');
         if (!cloudSection) return;
 
         if (!datasetId) {
@@ -476,6 +508,9 @@ const DatasetsModule = (() => {
             if (ghsSection) ghsSection.style.display = 'none';
             if (gehSection) gehSection.style.display = 'none';
             if (trafficResSection) trafficResSection.style.display = 'none';
+            if (s5pSection) s5pSection.style.display = 'none';
+            if (worldcoverSection) worldcoverSection.style.display = 'none';
+            if (jrcLayerSection) jrcLayerSection.style.display = 'none';
             return;
         }
 
@@ -487,6 +522,10 @@ const DatasetsModule = (() => {
         const isTraffic = datasetId === 'TRAFFIC_COUNTER';
         const isGhs = datasetId?.startsWith('GHS_');
         const isGeh = datasetId === 'GEH' || datasetId === 'ESRI_WB';
+        const isS5p = datasetId === 'S5P';
+        const isWorldcover = datasetId === 'WORLDCOVER';
+        const isJrc = datasetId === 'JRC_GSW';
+        const isStaticRaster = isGhs || isWorldcover || isJrc;
         if (isEarthquake && typeof JalaliDatePicker !== 'undefined') {
             JalaliDatePicker.clear();
             JalaliDatePicker.showRecentMonths();
@@ -496,13 +535,13 @@ const DatasetsModule = (() => {
         }
         const supportsCloud = CLOUD_CAPABLE.has(datasetId);
 
-        const noCloud = isOsm || isWeather || isDem || isGhs || isOvt || isEarthquake || isGeh || isTraffic;
+        const noCloud = isOsm || isWeather || isDem || isStaticRaster || isOvt || isEarthquake || isGeh || isTraffic || isS5p;
         cloudSection.style.display = noCloud ? 'none' : (supportsCloud ? 'block' : 'none');
         if (cloudNote) {
             cloudNote.style.display = noCloud ? 'none' : (supportsCloud ? 'none' : 'block');
         }
         if (dateSection) {
-            dateSection.style.display = (isOsm || isDem || isGhs || isOvt) ? 'none' : 'block';
+            dateSection.style.display = (isOsm || isDem || isStaticRaster || isOvt) ? 'none' : 'block';
         }
         if (osmSection) {
             osmSection.style.display = isOsm ? 'block' : 'none';
@@ -511,6 +550,9 @@ const DatasetsModule = (() => {
         if (ghsSection) ghsSection.style.display = isGhs ? 'block' : 'none';
         if (gehSection) gehSection.style.display = isGeh ? 'block' : 'none';
         if (trafficResSection) trafficResSection.style.display = isTraffic ? 'block' : 'none';
+        if (s5pSection) s5pSection.style.display = isS5p ? 'block' : 'none';
+        if (worldcoverSection) worldcoverSection.style.display = isWorldcover ? 'block' : 'none';
+        if (jrcLayerSection) jrcLayerSection.style.display = isJrc ? 'block' : 'none';
         if (isGhs && typeof SearchModule !== 'undefined' && SearchModule.loadGhsYears) SearchModule.loadGhsYears();
     }
 

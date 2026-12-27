@@ -18,6 +18,8 @@ from overture import router as overture_router
 from earthquake import router as earthquake_router
 from ghs import router as ghs_router
 from geh import router as geh_router
+from pc_raster import router as pc_raster_router
+from sentinel5p import router as s5p_router
 from docs_router import router as docs_router
 from traffic import router as traffic_router
 
@@ -41,6 +43,8 @@ app.include_router(overture_router, prefix="/overture", tags=["overture"])
 app.include_router(earthquake_router, prefix="/earthquakes", tags=["earthquakes"])
 app.include_router(ghs_router, prefix="/ghs", tags=["ghs"])
 app.include_router(geh_router, prefix="/geh", tags=["geh"])
+app.include_router(pc_raster_router, prefix="/pc-raster", tags=["pc-raster"])
+app.include_router(s5p_router, prefix="/s5p", tags=["s5p"])
 app.include_router(docs_router, prefix="/docs", tags=["docs"])
 app.include_router(traffic_router, prefix="/traffic-counters", tags=["traffic-counters"])
 

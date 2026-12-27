@@ -89,6 +89,9 @@ window.API_BASE = 'https://shahrkavi-api.onrender.com';
 | GHS - جمعیت | [`/docs/ghs-pop/`](/docs/ghs-pop/) |
 | GHS - سطح ساخته‌شده | [`/docs/ghs-built/`](/docs/ghs-built/) |
 | GHS - حجم ساخته‌شده | [`/docs/ghs-built-v/`](/docs/ghs-built-v/) |
+| ESA WorldCover | [`/docs/esa-worldcover/`](/docs/esa-worldcover/) |
+| JRC Global Surface Water | [`/docs/jrc-gsw/`](/docs/jrc-gsw/) |
+| Sentinel-5P | [`/docs/sentinel5p/`](/docs/sentinel5p/) |
 | OpenStreetMap | [`/docs/osm/`](/docs/osm/) |
 | Overture Maps | [`/docs/overture/`](/docs/overture/) |
 | هواشناسی | [`/docs/weather/`](/docs/weather/) |
@@ -144,6 +147,10 @@ shahrkavi/
 | `GET /landsat/dem` | جستجوی کاشیهای DEM |
 | `POST /landsat/process` | اجرای پردازش تصویر |
 | `GET /landsat/jobs/{id}` | وضعیت job |
+| `GET /pc-raster/{dataset}/search` | جستجوی کاشیهای WorldCover / JRC GSW |
+| `POST /pc-raster/{dataset}/process` | برش و ادغام رستر در صف پردازش |
+| `GET /pc-raster/jobs/{id}` | وضعیت job رستر |
+| `GET /s5p/search` | جستجوی گرانولهای Sentinel-5P |
 | `GET /osm/search-layers` | جستجوی OSM |
 | `GET /weather/search` | جستجوی هواشناسی |
 

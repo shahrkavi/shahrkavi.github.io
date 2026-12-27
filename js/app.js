@@ -68,6 +68,8 @@ const AppState = {
     earthquakeInfo: null,
     demInfo: null,  // DEM search summary {count, tiles}
     ghsInfo: null,
+    pcRasterInfo: null,  // PC raster search summary (WorldCover / JRC GSW)
+    s5pInfo: null,       // Sentinel-5P search summary
     gehInfo: null,  // Google Earth Historical Imagery search summary
     selectedGehDate: null,  // Currently selected GEH date feature
     cart: [],
@@ -530,6 +532,7 @@ function initWizardNavigation() {
             return true;
         }
         if (dataset.startsWith('GHS_')) return true;
+        if (dataset === 'WORLDCOVER' || dataset === 'JRC_GSW' || dataset === 'S5P') return true;
         if (dataset === 'GEH' || dataset === 'ESRI_WB') {
             if (!AppState.selectedGehDate) {
                 showToast('لطفاً یک تاریخ از جدول نتایج انتخاب کنید', 'warning');

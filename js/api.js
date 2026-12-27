@@ -171,6 +171,16 @@ const ApiService = (() => {
                     return;
                 }
 
+                if (dataset === 'WORLDCOVER' || dataset === 'JRC_GSW') {
+                    resolve(await searchPcRaster(criteria));
+                    return;
+                }
+
+                if (dataset === 'S5P') {
+                    resolve(await searchS5p(criteria));
+                    return;
+                }
+
                 if (dataset === 'GEH' || dataset === 'ESRI_WB') {
                     resolve(await searchGeh(criteria));
                     return;
@@ -587,6 +597,37 @@ const ApiService = (() => {
             }));
     }
 
+    function searchPcRaster(criteria) {
+        const dataset = criteria.dataset === 'JRC_GSW' ? 'jrc-gsw' : 'worldcover';
+        const params = new URLSearchParams({
+            north: criteria.north, south: criteria.south, east: criteria.east, west: criteria.west,
+        });
+        if (dataset === 'worldcover') {
+            if (criteria.worldcoverYears?.length) params.set('years', criteria.worldcoverYears.join(','));
+        } else if (criteria.jrcLayers?.length) {
+            params.set('layers', criteria.jrcLayers.join(','));
+        }
+        return fetch(`${API_BASE}/pc-raster/${dataset}/search?${params}`)
+            .then(response => response.json().then(data => {
+                if (!response.ok) throw new Error(data.detail || 'خطا در جستجوی رستر');
+                return data;
+            }));
+    }
+
+    function searchS5p(criteria) {
+        const params = new URLSearchParams({
+            north: criteria.north, south: criteria.south, east: criteria.east, west: criteria.west,
+            dateFrom: criteria.dateFrom, dateTo: criteria.dateTo,
+            product: criteria.s5pProduct || 'no2',
+            mode: criteria.s5pMode || 'all',
+        });
+        return fetch(`${API_BASE}/s5p/search?${params}`)
+            .then(response => response.json().then(data => {
+                if (!response.ok) throw new Error(data.detail || 'خطا در جستجوی Sentinel-5P');
+                return data;
+            }));
+    }
+
     function trafficGeometry(criteria) {
         const points = (criteria.regionGeometry || []).map(point => [point.lng, point.lat]);
         if (points.length < 3) throw new Error('محدوده چندضلعی معتبر نیست');
@@ -671,6 +712,8 @@ const ApiService = (() => {
         search,
         fetchAvailableDates,
         searchGhs,
+        searchPcRaster,
+        searchS5p,
         searchGeh,
         exportTrafficCounters,
         getDownloadUrl,

@@ -62,7 +62,7 @@ const ProcessingPage = (() => {
     function getSourceFromUrl() {
         const params = new URLSearchParams(window.location.search);
         const value = params.get('source');
-        return value === 'overture' || value === 'ghs' || value === 'geh' || value === 'traffic' || value === 'osm' ? value : 'landsat';
+        return value === 'overture' || value === 'ghs' || value === 'geh' || value === 'traffic' || value === 'osm' || value === 'pcraster' ? value : 'landsat';
     }
 
     function jobApiBase() {
@@ -71,6 +71,7 @@ const ProcessingPage = (() => {
         if (source === 'geh') return `${API_BASE}/geh`;
         if (source === 'traffic') return `${API_BASE}/traffic-counters`;
         if (source === 'osm') return `${API_BASE}/osm`;
+        if (source === 'pcraster') return `${API_BASE}/pc-raster`;
         return `${API_BASE}/landsat`;
     }
 
@@ -98,6 +99,7 @@ function showJob(job) {
         const isGeh = source === 'geh' || job.dataset === 'GEH';
         const isTraffic = source === 'traffic' || job.dataset === 'TRAFFIC_COUNTER';
         const isOsm = source === 'osm' || job.dataset === 'OSM';
+        const isPcRaster = source === 'pcraster' || job.dataset === 'WORLDCOVER' || job.dataset === 'JRC_GSW';
 
         // Metadata
         document.getElementById('jobIdLabel').textContent = job.job_id || '--';
@@ -128,10 +130,12 @@ function showJob(job) {
             document.getElementById('jobSceneCountLabel').textContent =
                 Number.isFinite(job.total) ? toFaNum(job.total) + ' عنصر' : '--';
         } else {
-            document.getElementById('jobProcessLabel').textContent = isGhs
+            document.getElementById('jobProcessLabel').textContent = isPcRaster
+                ? 'برش و ادغام رسترها'
+                : isGhs
                 ? 'دانلود گروهی رسترها'
                 : PROCESS_TYPE_LABELS[job.process_type] || job.process_type || '--';
-            document.getElementById('jobSceneCountTitle').textContent = 'تعداد صحنه';
+            document.getElementById('jobSceneCountTitle').textContent = isPcRaster ? 'تعداد لایه' : 'تعداد صحنه';
             document.getElementById('jobSceneCountLabel').textContent =
                 toFaNum((job.scene_ids || []).length);
         }
@@ -156,7 +160,7 @@ function showJob(job) {
                 btnDownload.classList.remove('disabled');
                 btnDownload.setAttribute('aria-disabled', 'false');
                 const isZipOutput = /\.zip(\?|$)/i.test(job.download_url);
-                btnDownload.innerHTML = (isOverture || isGhs || isGeh || isTraffic || isOsm)
+                btnDownload.innerHTML = (isOverture || isGhs || isGeh || isTraffic || isOsm || isPcRaster)
                     ? '<i class="bi bi-download"></i> دانلود فایل'
                     : (isZipOutput
                         ? '<i class="bi bi-download"></i> دانلود فایل‌های باند (ZIP)'
@@ -236,22 +240,33 @@ function showJob(job) {
                 }[j.status] || `<span class="badge text-bg-secondary">${j.status}</span>`;
                 const isGeh = j.dataset === 'GEH';
                 const isOverture = j.dataset === 'OVT';
-                const label = isOverture
+                const isPcRaster = j.dataset === 'WORLDCOVER' || j.dataset === 'JRC_GSW';
+                const label = isPcRaster
+                    ? 'برش و ادغام رسترها'
+                    : isOverture
                     ? `تبدیل به ${({ shp: 'Shapefile', geojson: 'GeoJSON', gpkg: 'GeoPackage' }[j.format] || j.format || '')}`
                     : j.dataset === 'OSM'
                     ? `خروجی OSM ${({ shp: 'Shapefile', geojson: 'GeoJSON', kml: 'KML', gpkg: 'GeoPackage', csv: 'CSV' }[j.format] || j.format || '')}`
                     : (PROCESS_TYPE_LABELS[j.process_type] || j.process_type || 'پردازش');
-                const detail = isGeh
+                const detail = isPcRaster
+                    ? `${toFaNum((j.scene_ids || []).length)} لایه`
+                    : isGeh
                     ? `${toFaNum((j.scene_ids || []).length)} تصویر`
                     : isOverture
                     ? `${toFaNum(j.total_buildings)} ساختمان`
                     : j.dataset === 'OSM'
                     ? `${toFaNum(j.total)} عنصر`
                     : `${toFaNum((j.scene_ids || []).length)} صحنه`;
+                const jobSource = j.dataset === 'GEH' ? 'geh'
+                    : j.dataset === 'OSM' ? 'osm'
+                    : j.dataset?.startsWith('GHS_') ? 'ghs'
+                    : isOverture ? 'overture'
+                    : isPcRaster ? 'pcraster'
+                    : 'landsat';
                 const link = j.status === 'success' && j.download_url
                     ? `<a class="small" href="${apiUrl(j.download_url)}"><i class="bi bi-download"></i> دانلود</a>`
                     : (j.status === 'queued' || j.status === 'running')
-                        ? `<a class="small" href="processing.html?job=${encodeURIComponent(j.job_id)}&source=${j.dataset === 'GEH' ? 'geh' : j.dataset === 'OSM' ? 'osm' : j.dataset?.startsWith('GHS_') ? 'ghs' : isOverture ? 'overture' : 'landsat'}"><i class="bi bi-arrow-left"></i> پیگیری</a>`
+                        ? `<a class="small" href="processing.html?job=${encodeURIComponent(j.job_id)}&source=${jobSource}"><i class="bi bi-arrow-left"></i> پیگیری</a>`
                         : '';
                 return `
                     <div class="d-flex align-items-center justify-content-between py-2 border-bottom ${active ? 'bg-light rounded px-2' : ''}">

@@ -375,6 +375,39 @@
                                 <div id="ghsYearOptions" class="row g-2"></div>
                             </div>
 
+                            <!-- ESA WorldCover Years Section -->
+                            <div class="search-section" id="worldcoverYearSection" style="display:none">
+                                <h6 class="section-title"><i class="bi bi-map"></i> سال‌های ESA WorldCover</h6>
+                                <p class="text-muted small mb-2">سال‌های نقشه پوشش زمین ۱۰ متری را انتخاب کنید.</p>
+                                <div id="worldcoverYearOptions" class="row g-2"></div>
+                            </div>
+
+                            <!-- JRC GSW Layers Section -->
+                            <div class="search-section" id="jrcLayerSection" style="display:none">
+                                <h6 class="section-title"><i class="bi bi-droplet"></i> لایه‌های JRC Global Surface Water</h6>
+                                <p class="text-muted small mb-2">لایه‌های آب سطحی (۱۹۸۴ تا ۲۰۲۰) را انتخاب کنید.</p>
+                                <div id="jrcLayerOptions" class="row g-2"></div>
+                            </div>
+
+                            <!-- Sentinel-5P Product Section -->
+                            <div class="search-section" id="s5pProductSection" style="display:none">
+                                <h6 class="section-title"><i class="bi bi-cloud-haze"></i> محصول Sentinel-5P</h6>
+                                <p class="text-muted small mb-2">محصول جوی مورد نظر را انتخاب کنید؛ نتایج گرانول‌های عبور ماهواره هستند.</p>
+                                <div class="mb-2">
+                                    <label class="form-label small mb-1" for="s5pProduct">محصول (Species)</label>
+                                    <select class="form-select form-select-sm" id="s5pProduct"></select>
+                                </div>
+                                <div>
+                                    <label class="form-label small mb-1" for="s5pMode">حالت پردازش</label>
+                                    <select class="form-select form-select-sm" id="s5pMode">
+                                        <option value="all" selected>همه حالت‌ها</option>
+                                        <option value="OFFL">OFFL — پردازش آفلاین</option>
+                                        <option value="NRTI">NRTI — نزدیک به زمان واقعی</option>
+                                        <option value="RPRO">RPRO — پردازش مجدد</option>
+                                    </select>
+                                </div>
+                            </div>
+
 
                             <!-- OSM Tag Filters Section -->
                             <div class="search-section" id="osmTagSection" style="display:none">
