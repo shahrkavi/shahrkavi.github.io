@@ -138,6 +138,20 @@ const DatasetsModule = (() => {
         'ch4': 'متان (CH₄)',
         'cloud': 'ابر (Cloud Fraction)',
         'aer-ai': 'شاخص اروسول (Aerosol Index)',
+        'nitrogendioxide_tropospheric_column': 'ستون تروپوسفری NO₂',
+        'nitrogendioxide_total_column': 'ستون کل NO₂',
+        'sulfurdioxide_total_vertical_column': 'ستون کل SO₂',
+        'ozone_total_vertical_column': 'ستون کل O₃',
+        'ozone_tropospheric_vertical_column': 'ستون تروپوسفری O₃',
+        'carbonmonoxide_total_column': 'ستون کل CO',
+        'carbonmonoxide_total_column_precision': 'دقت ستون CO',
+        'formaldehyde_tropospheric_vertical_column': 'ستون تروپوسفری HCHO',
+        'methane_mixing_ratio': 'نسبت اختلاط CH₄',
+        'cloud_fraction': 'کسر ابر',
+        'cloud_albedo': 'آلبدوی ابر',
+        'cloud_top_pressure': 'فشار بالای ابر',
+        'absorbing_aerosol_index': 'شاخص اروسول جذبی',
+        'qa_value': 'کیفیت پیکسل (QA)',
     };
 
     let openCategoryId = null;

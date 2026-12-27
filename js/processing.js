@@ -62,7 +62,7 @@ const ProcessingPage = (() => {
     function getSourceFromUrl() {
         const params = new URLSearchParams(window.location.search);
         const value = params.get('source');
-        return value === 'overture' || value === 'ghs' || value === 'geh' || value === 'traffic' || value === 'osm' || value === 'pcraster' ? value : 'landsat';
+        return value === 'overture' || value === 'ghs' || value === 'geh' || value === 'traffic' || value === 'osm' || value === 'pcraster' || value === 's5p' ? value : 'landsat';
     }
 
     function jobApiBase() {
@@ -72,6 +72,7 @@ const ProcessingPage = (() => {
         if (source === 'traffic') return `${API_BASE}/traffic-counters`;
         if (source === 'osm') return `${API_BASE}/osm`;
         if (source === 'pcraster') return `${API_BASE}/pc-raster`;
+        if (source === 's5p') return `${API_BASE}/s5p`;
         return `${API_BASE}/landsat`;
     }
 
@@ -100,6 +101,7 @@ function showJob(job) {
         const isTraffic = source === 'traffic' || job.dataset === 'TRAFFIC_COUNTER';
         const isOsm = source === 'osm' || job.dataset === 'OSM';
         const isPcRaster = source === 'pcraster' || job.dataset === 'WORLDCOVER' || job.dataset === 'JRC_GSW';
+        const isS5p = source === 's5p' || job.dataset === 'S5P';
 
         // Metadata
         document.getElementById('jobIdLabel').textContent = job.job_id || '--';
@@ -132,10 +134,12 @@ function showJob(job) {
         } else {
             document.getElementById('jobProcessLabel').textContent = isPcRaster
                 ? 'برش و ادغام رسترها'
+                : isS5p
+                ? 'برش و ادغام داده‌های Sentinel-5P'
                 : isGhs
                 ? 'دانلود گروهی رسترها'
                 : PROCESS_TYPE_LABELS[job.process_type] || job.process_type || '--';
-            document.getElementById('jobSceneCountTitle').textContent = isPcRaster ? 'تعداد لایه' : 'تعداد صحنه';
+            document.getElementById('jobSceneCountTitle').textContent = 'تعداد صحنه';
             document.getElementById('jobSceneCountLabel').textContent =
                 toFaNum((job.scene_ids || []).length);
         }
@@ -160,7 +164,7 @@ function showJob(job) {
                 btnDownload.classList.remove('disabled');
                 btnDownload.setAttribute('aria-disabled', 'false');
                 const isZipOutput = /\.zip(\?|$)/i.test(job.download_url);
-                btnDownload.innerHTML = (isOverture || isGhs || isGeh || isTraffic || isOsm || isPcRaster)
+                btnDownload.innerHTML = (isOverture || isGhs || isGeh || isTraffic || isOsm || isPcRaster || isS5p)
                     ? '<i class="bi bi-download"></i> دانلود فایل'
                     : (isZipOutput
                         ? '<i class="bi bi-download"></i> دانلود فایل‌های باند (ZIP)'
@@ -241,8 +245,11 @@ function showJob(job) {
                 const isGeh = j.dataset === 'GEH';
                 const isOverture = j.dataset === 'OVT';
                 const isPcRaster = j.dataset === 'WORLDCOVER' || j.dataset === 'JRC_GSW';
+                const isS5p = j.dataset === 'S5P';
                 const label = isPcRaster
                     ? 'برش و ادغام رسترها'
+                    : isS5p
+                    ? 'برش و ادغام Sentinel-5P'
                     : isOverture
                     ? `تبدیل به ${({ shp: 'Shapefile', geojson: 'GeoJSON', gpkg: 'GeoPackage' }[j.format] || j.format || '')}`
                     : j.dataset === 'OSM'
@@ -262,6 +269,7 @@ function showJob(job) {
                     : j.dataset?.startsWith('GHS_') ? 'ghs'
                     : isOverture ? 'overture'
                     : isPcRaster ? 'pcraster'
+                    : isS5p ? 's5p'
                     : 'landsat';
                 const link = j.status === 'success' && j.download_url
                     ? `<a class="small" href="${apiUrl(j.download_url)}"><i class="bi bi-download"></i> دانلود</a>`

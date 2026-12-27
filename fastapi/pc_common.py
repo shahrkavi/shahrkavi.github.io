@@ -1,15 +1,14 @@
 """Shared helpers for Planetary Computer static raster datasets.
 
 Holds the dataset/layer definitions for ESA WorldCover and JRC Global Surface
-Water, the class colormaps used for previews, and the COG mosaic/crop engine
-used by both the synchronous preview endpoint and the queued crop/merge jobs.
+Water and the COG mosaic/crop engine used by the queued crop jobs.
 
 COG access is streamed over ``/vsicurl/`` from the SAS-signed Planetary Computer
-blob URLs, so no dataset is ever mirrored locally.
+blob URLs, so no dataset is ever mirrored locally. Map previews are rendered by
+the Planetary Computer titiler (item ``tilejson`` / ``rendered_preview`` assets),
+exactly like Landsat/Sentinel scene previews.
 """
 
-import struct
-import zlib
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -35,86 +34,9 @@ VSICURL_ENV = {
     "CPL_VSIL_CURL_CACHE_SIZE": "67108864",
 }
 
-# === Colormaps ===
-
-# ESA WorldCover classification:classes color-hints (11 discrete classes).
-WORLDCOVER_COLORMAP = {
-    10: (0x00, 0x64, 0x00),   # Tree cover
-    20: (0xFF, 0xBB, 0x22),   # Shrubland
-    30: (0xFF, 0xFF, 0x4C),   # Grassland
-    40: (0xF0, 0x96, 0xFF),   # Cropland
-    50: (0xFA, 0x00, 0x00),   # Built-up
-    60: (0xB4, 0xB4, 0xB4),   # Bare / sparse vegetation
-    70: (0xF0, 0xF0, 0xF0),   # Snow and ice
-    80: (0x00, 0x64, 0xC8),   # Permanent water bodies
-    90: (0x00, 0x96, 0xA0),   # Herbaceous wetland
-    95: (0x00, 0xCF, 0x75),   # Mangroves
-    100: (0xFA, 0xE6, 0xA0),  # Moss and lichen
-}
-
-WORLDCOVER_CLASS_LABELS = {
-    10: "پوشش درختی", 20: "بوته‌زار", 30: "مرتع", 40: "زمین کشاورزی",
-    50: "ساخت‌وساز", 60: "زمین بایر", 70: "برف و یخ", 80: "آب دائمی",
-    90: "تالاب علفی", 95: "جنگل حرا", 100: "خزه و گلسنگ",
-}
-
-# JRC GSW transitions classes (discrete).
-JRC_TRANSITIONS_COLORMAP = {
-    1: (0x08, 0x51, 0x9C),   # Permanent
-    2: (0x31, 0x82, 0xBD),   # New permanent
-    3: (0xD7, 0x30, 0x1F),   # Lost permanent
-    4: (0x6B, 0xAE, 0xD6),   # Seasonal
-    5: (0xF1, 0x69, 0x13),   # New seasonal
-    6: (0xFD, 0xAE, 0x6B),   # Lost seasonal
-    7: (0x23, 0x8B, 0x45),   # Seasonal to permanent
-    8: (0xE7, 0x29, 0x8A),   # Permanent to seasonal
-    9: (0x78, 0xC6, 0x79),   # Ephemeral permanent
-    10: (0xC2, 0xE6, 0x99),  # Ephemeral seasonal
-}
-
-JRC_TRANSITION_LABELS = {
-    1: "آب دائمی", 2: "آب دائمی جدید", 3: "از‌دست‌رفتن آب دائمی",
-    4: "آب فصلی", 5: "آب فصلی جدید", 6: "از‌دست‌رفتن آب فصلی",
-    7: "فصلی به دائمی", 8: "دائمی به فصلی", 9: "آب دائمی گذرا",
-    10: "آب فصلی گذرا",
-}
-
-JRC_EXTENT_COLORMAP = {
-    1: (0x00, 0x64, 0xC8),   # Water
-}
-
-
-def _ramp(stops: List[Tuple[float, Tuple[int, int, int]]]):
-    """Build a value->RGB callable from (value, rgb) stops (linear)."""
-    values = np.array([s[0] for s in stops], dtype="float64")
-    colors = np.array([s[1] for s in stops], dtype="float64")
-
-    def apply(data: np.ndarray) -> np.ndarray:
-        out = np.empty(data.shape + (3,), dtype="uint8")
-        for channel in range(3):
-            out[..., channel] = np.clip(
-                np.interp(data, values, colors[:, channel]), 0, 255
-            ).astype("uint8")
-        return out
-
-    return apply
-
-
-# Continuous layers: fixed semantic ranges (percent / months / change intensity).
-# NOTE: the JRC "change" raster is offset-encoded: stored value = change + 100
-# (0..200 with 100 = no change); 253/254/255 are special classes (verified
-# against the published COGs), handled via ``mask_values``.
-JRC_CONTINUOUS_RAMPS = {
-    # occurrence & recurrence: 0-100 %
-    "occurrence": (0.0, 100.0, _ramp([(0, (0xF7, 0xFB, 0xFF)), (50, (0x6B, 0xAE, 0xD6)), (100, (0x08, 0x30, 0x6B))])),
-    "recurrence": (0.0, 100.0, _ramp([(0, (0xF7, 0xFB, 0xFF)), (50, (0x6B, 0xAE, 0xD6)), (100, (0x08, 0x30, 0x6B))])),
-    # seasonality: 0-12 months
-    "seasonality": (0.0, 12.0, _ramp([(0, (0xF7, 0xFB, 0xFF)), (6, (0x6B, 0xAE, 0xD6)), (12, (0x08, 0x30, 0x6B))])),
-    # change intensity: 0..200 (100 = no change; loss -> gain)
-    "change": (0.0, 200.0, _ramp([(0, (0xB1, 0x00, 0x26)), (100, (0xF7, 0xF7, 0xF7)), (200, (0x08, 0x30, 0x6B))])),
-}
-
 # === Dataset definitions ===
+# "layers" maps band keys (used by the process tab's band selection and the
+# download modal) to their labels and raster nodata handling.
 
 DATASETS = {
     "worldcover": {
@@ -124,8 +46,7 @@ DATASETS = {
         "resolution": "۱۰ متر",
         "years": [2020, 2021],
         "layers": {
-            "map": {"label": "پوشش زمین (Land Cover)", "kind": "classes",
-                    "colormap": WORLDCOVER_COLORMAP, "nodata": 0},
+            "map": {"label": "پوشش زمین (Land Cover)", "nodata": 0},
         },
     },
     "jrc-gsw": {
@@ -135,37 +56,15 @@ DATASETS = {
         "resolution": "حدود ۲۵ متر",
         "years": [],  # single epoch (1984-2020), no year selector
         "layers": {
-            "occurrence": {"label": "فراوانی آب (Occurrence)", "kind": "continuous", "nodata": 255},
-            "recurrence": {"label": "بازگشت آب (Recurrence)", "kind": "continuous", "nodata": 255},
-            "seasonality": {"label": "فصلی بودن (Seasonality)", "kind": "continuous", "nodata": 255},
-            "change": {"label": "شدت تغییر (Change)", "kind": "continuous", "nodata": 255,
-                       "mask_values": [253, 254]},
-            "extent": {"label": "حداکثر گستره آب (Max Extent)", "kind": "classes",
-                       "colormap": JRC_EXTENT_COLORMAP, "nodata": 255},
-            "transitions": {"label": "گذارها (Transitions)", "kind": "classes",
-                            "colormap": JRC_TRANSITIONS_COLORMAP, "nodata": 255},
+            "occurrence": {"label": "فراوانی آب (Occurrence)", "nodata": 255},
+            "recurrence": {"label": "بازگشت آب (Recurrence)", "nodata": 255},
+            "seasonality": {"label": "فصلی بودن (Seasonality)", "nodata": 255},
+            # stored = change + 100 (0..200); 253/254/255 are special classes
+            "change": {"label": "شدت تغییر (Change)", "nodata": 255},
+            "extent": {"label": "حداکثر گستره آب (Max Extent)", "nodata": 255},
+            "transitions": {"label": "گذارها (Transitions)", "nodata": 255},
         },
     },
-}
-
-# Sentinel-5P L2 products exposed by the app (the atmospheric trace gases;
-# the VIIRS/NPP auxiliary cloud masks are intentionally excluded).
-S5P_PRODUCTS = {
-    "no2": "دی‌اکسید نیتروژن (NO₂)",
-    "so2": "دی‌اکسید گوگرد (SO₂)",
-    "o3": "ازن کل (O₃)",
-    "o3-tcl": "ازن تروپوسفری (O₃ TCL)",
-    "co": "مونوکسید کربن (CO)",
-    "hcho": "فرمالدهید (HCHO)",
-    "ch4": "متان (CH₄)",
-    "cloud": "ابر (Cloud Fraction)",
-    "aer-ai": "شاخص اروسول (Aerosol Index)",
-}
-
-S5P_MODES = {
-    "NRTI": "نزدیک به زمان واقعی (NRTI)",
-    "OFFL": "پردازش آفلاین (OFFL)",
-    "RPRO": "پردازش مجدد (RPRO)",
 }
 
 
@@ -324,65 +223,3 @@ def write_geotiff(path: Path, mosaic: dict, layer_key: str) -> Path:
         destination.write(mosaic["array"], 1)
         destination.set_band_description(1, layer_key)
     return path
-
-
-def colorize(array: np.ndarray, layer_key: str, layer_def: dict,
-             nodata) -> np.ndarray:
-    """Map a raw band to an RGBA uint8 image using the layer's colormap/ramp.
-
-    Unclassified / nodata pixels get alpha 0 (transparent) so previews overlay
-    cleanly on the basemap.
-    """
-    data = np.asarray(array)
-    valid = np.isfinite(data)
-    if nodata is not None and not (isinstance(nodata, float) and np.isnan(nodata)):
-        valid &= data != nodata
-    for masked in layer_def.get("mask_values") or []:
-        valid &= data != masked
-
-    if layer_def.get("kind") == "classes":
-        rgb = np.zeros(data.shape + (3,), dtype="uint8")
-        colormap = layer_def.get("colormap") or {}
-        for value, color in colormap.items():
-            rgb[data == value] = color
-        class_valid = np.zeros(data.shape, dtype=bool)
-        for value in colormap:
-            class_valid |= data == value
-        rgba = np.concatenate([rgb, np.where(class_valid, 255, 0).astype("uint8")[..., None]], axis=-1)
-        return rgba
-
-    ramp_spec = JRC_CONTINUOUS_RAMPS.get(layer_key)
-    if ramp_spec is None:
-        # Fallback: percentile grayscale stretch (GHS-style).
-        values = data.astype("float64")
-        sample = values[valid & (values != 0)]
-        if sample.size:
-            low, high = np.percentile(sample, [2, 98])
-            if high <= low:
-                high = low + 1
-        else:
-            low, high = 0.0, 1.0
-        scaled = np.clip((values - low) * 255 / (high - low), 0, 255).astype("uint8")
-        scaled[~valid] = 0
-        return np.concatenate([np.stack([scaled] * 3, axis=-1),
-                               np.where(valid, 255, 0).astype("uint8")[..., None]], axis=-1)
-
-    low, high, ramp = ramp_spec
-    values = np.clip(data.astype("float64"), low, high)
-    rgb = ramp(values)
-    return np.concatenate([rgb, np.where(valid, 255, 0).astype("uint8")[..., None]], axis=-1)
-
-
-def encode_rgb_png(pixels: np.ndarray) -> bytes:
-    """Encode an (H, W, 3) or (H, W, 4) uint8 array as a PNG."""
-    height, width = pixels.shape[:2]
-    channels = pixels.shape[2]
-    color_type = 2 if channels == 3 else 6
-    raw = b"".join(b"\x00" + pixels[row].tobytes() for row in range(height))
-
-    def chunk(kind: bytes, data: bytes) -> bytes:
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
-
-    signature = b"\x89PNG\r\n\x1a\n"
-    header = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
-    return signature + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")

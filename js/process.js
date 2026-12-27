@@ -105,6 +105,9 @@ const ProcessModule = (() => {
     const PROCESS_TYPES_BY_DATASET = {
         S1: ['crop'],
         DEM: ['crop', 'hillshade', 'elevation', 'height_points'],
+        WORLDCOVER: ['crop'],
+        JRC_GSW: ['crop'],
+        S5P: ['crop'],
     };
 
     /** Rebuild the process-type dropdown using only valid operations. */
@@ -698,7 +701,12 @@ function runTrafficExport() {
 
     function populateBandsForDataset() {
         const dataset = AppState.searchCriteria.dataset;
-        const bands = DatasetsModule.BANDS_BY_SATELLITE[dataset] || [];
+        // Prefer the scene rows' own band list (PC raster tiles and S5P
+        // granules carry theirs); fall back to the static per-satellite map.
+        const rowBands = (AppState.searchResults || [])
+            .map(item => item.bands)
+            .find(bands => Array.isArray(bands) && bands.length > 0);
+        const bands = rowBands || DatasetsModule.BANDS_BY_SATELLITE[dataset] || [];
         const bandLabels = DatasetsModule.BAND_LABELS;
 
         availableBands = bands;
@@ -897,8 +905,17 @@ function runTrafficExport() {
         // Build request based on process type
         const request = buildProcessRequest(sceneIds, cropBounds);
 
-        // Call backend API - jobs are queued and run in the background
-        return fetch(`${API_BASE}/landsat/process`, {
+        // Call backend API - jobs are queued and run in the background.
+        // Raster tiles (WorldCover / JRC GSW) and Sentinel-5P granules run on
+        // their own routers and job queues; everything else uses landsat's.
+        const requestDataset = AppState.searchCriteria.dataset || '';
+        const isPcRaster = requestDataset === 'WORLDCOVER' || requestDataset === 'JRC_GSW';
+        const isS5p = requestDataset === 'S5P';
+        const processBase = isPcRaster ? `${API_BASE}/pc-raster/process`
+            : isS5p ? `${API_BASE}/s5p/process`
+            : `${API_BASE}/landsat/process`;
+
+        return fetch(processBase, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(request)
@@ -912,8 +929,9 @@ function runTrafficExport() {
                 if (response.job_id) {
                     showToast('درخواست شما در صف پردازش قرار گرفت', 'success');
                     // Give the toast a moment to render, then open the job page
+                    const sourceParam = isPcRaster ? '&source=pcraster' : isS5p ? '&source=s5p' : '';
                     setTimeout(() => {
-                        window.location.href = `processing.html?job=${encodeURIComponent(response.job_id)}`;
+                        window.location.href = `processing.html?job=${encodeURIComponent(response.job_id)}${sourceParam}`;
                     }, 800);
                 } else if (response.success) {
                     // Backward-compatible synchronous result

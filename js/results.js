@@ -59,8 +59,6 @@ EventBus.on('tab:changed', (tab) => {
                 else if (isTrafficMode() && AppState.trafficInfo) renderResults();
                 else if (isDemMode() && AppState.demInfo) renderResults();
                 else if (isGhsMode() && AppState.ghsInfo) renderResults();
-                else if (isPcRasterMode() && AppState.pcRasterInfo) renderResults();
-                else if (isS5pMode() && AppState.s5pInfo) renderResults();
                 else if (isGehMode() && AppState.gehInfo) renderResults();
                 else if (allResults.length > 0) renderResults();
             }
@@ -175,26 +173,6 @@ if (isTrafficMode()) {
             return;
         }
 
-        if (isPcRasterMode()) {
-            currentResults = allResults.slice();
-            currentPage = 1;
-            AppState.selectedScenes = currentResults.map(item => item.id);
-            AppState.selectedScene = currentResults[0]?.id || null;
-            setSummaryResults(total, currentResults.length, response.message);
-            renderResults();
-            return;
-        }
-
-        if (isS5pMode()) {
-            currentResults = allResults.slice();
-            currentPage = 1;
-            AppState.selectedScenes = currentResults.map(item => item.id);
-            AppState.selectedScene = currentResults[0]?.id || null;
-            setSummaryResults(total, currentResults.length, response.message);
-            renderResults();
-            return;
-        }
-
         if (isGehMode()) {
             currentResults = allResults.slice();
             currentPage = 1;
@@ -262,16 +240,6 @@ if (isTrafficMode()) {
 
         if (isGhsMode()) {
             renderGhsResults();
-            return;
-        }
-
-        if (isPcRasterMode()) {
-            renderPcRasterResults();
-            return;
-        }
-
-        if (isS5pMode()) {
-            renderS5pResults();
             return;
         }
 
@@ -1218,279 +1186,6 @@ tbody.innerHTML = currentResults.map(item => `
         resetGhsPreviewButtons();
     }
 
-    // === Planetary Computer static raster (WorldCover / JRC GSW) results ===
-
-    let pcPreviewObjectUrl = null;
-    let activePcPreviewId = null;
-
-    function isPcRasterMode() {
-        const ds = AppState.searchCriteria.dataset || '';
-        return ds === 'WORLDCOVER' || ds === 'JRC_GSW';
-    }
-
-    function pcRasterApiPath() {
-        return (AppState.searchCriteria.dataset || '') === 'JRC_GSW' ? 'jrc-gsw' : 'worldcover';
-    }
-
-    function renderPcRasterResults() {
-        MapModule.clearUserLayers();
-        MapModule.clearImageOverlays();
-        clearPcPreviewState();
-
-        const rows = currentResults;
-        const countEl = document.getElementById('resultsCount');
-        if (countEl) countEl.textContent = `${toPersianNum(rows.length)} کاشی رستری یافت شد`;
-        const badge = document.getElementById('resultsBadge');
-        if (badge) {
-            badge.textContent = toPersianNum(rows.length);
-            badge.style.display = rows.length ? 'inline' : 'none';
-        }
-        document.getElementById('dateFilterRow')?.classList.add('d-none');
-        document.getElementById('osmResultsSummary')?.classList.add('d-none');
-        document.getElementById('resultsSelectionCount').style.display = 'none';
-        const next = document.getElementById('btnGoProcess');
-        if (next) next.style.display = 'none';
-        const pagination = document.getElementById('resultsPagination');
-        if (pagination) pagination.style.display = 'none';
-
-        const thead = document.querySelector('#resultsTable thead');
-        if (thead) thead.innerHTML = '<tr><th>لایه</th><th>سال</th><th>کاشی</th><th>تفکیک</th><th>عملیات</th></tr>';
-
-        // Header button: enqueue crop/merge of every row in one queued job.
-        const resultsHeader = document.querySelector('.results-header .d-flex');
-        document.getElementById('btnPcProcessAll')?.remove();
-        if (resultsHeader && rows.length) {
-            const processAll = document.createElement('button');
-            processAll.type = 'button';
-            processAll.id = 'btnPcProcessAll';
-            processAll.className = 'btn btn-sm btn-outline-success';
-            processAll.innerHTML = '<i class="bi bi-gear"></i> برش و ادغام همه';
-            processAll.addEventListener('click', () => withButtonLoading(
-                processAll, () => enqueuePcProcess(rows), 'در حال ثبت درخواست...'
-            ).catch(error => {
-                console.error('PC raster process error:', error);
-                showToast('خطا در ثبت درخواست پردازش', 'error');
-            }));
-            resultsHeader.appendChild(processAll);
-        }
-
-        const tbody = document.getElementById('resultsTableBody');
-        if (!tbody) return;
-        tbody.innerHTML = rows.length ? rows.map(row => `
-            <tr>
-                <td>${escapeHtml(row.layer_label || row.layer)}</td>
-                <td>${row.year ? toPersianNum(row.year) : '۱۹۸۴-۲۰۲۰'}</td>
-                <td dir="ltr" class="small">${escapeHtml(row.tile || '')}</td>
-                <td>${escapeHtml(row.resolution || '')}</td>
-                <td>
-                    <div class="d-flex gap-1">
-                        <button type="button" class="btn btn-sm btn-outline-primary pc-preview" data-id="${escapeHtml(row.id)}" data-url="${escapeHtml(row.preview_url)}" title="پیش‌نمایش روی نقشه"><i class="bi bi-map"></i></button>
-                        <button type="button" class="btn btn-sm btn-outline-success pc-process" data-layer="${escapeHtml(row.layer)}" data-year="${row.year ?? ''}" data-item="${escapeHtml(row.item_id || '')}" title="برش و ادغام در صف پردازش"><i class="bi bi-gear"></i></button>
-                        <a class="btn btn-sm btn-outline-secondary" href="${API_BASE}${escapeHtml(row.original_url || '')}" title="دانلود فایل اصلی COG"><i class="bi bi-download"></i></a>
-                    </div>
-                </td>
-            </tr>`).join('') : '<tr class="results-empty"><td colspan="5" class="text-center text-muted py-4">کاشی رستری یافت نشد</td></tr>';
-
-        tbody.querySelectorAll('.pc-preview').forEach(button => {
-            button.addEventListener('click', () => withButtonLoading(
-                button, () => togglePcPreview(button), 'در حال دریافت...'
-            ).catch(error => {
-                console.error('PC raster preview error:', error);
-                showToast('خطا در دریافت پیش‌نمایش', 'error');
-                clearPcPreviewState();
-            }));
-        });
-        tbody.querySelectorAll('.pc-process').forEach(button => {
-            button.addEventListener('click', () => withButtonLoading(button, () => {
-                const row = rows.find(r => r.layer === button.dataset.layer
-                    && String(r.year ?? '') === button.dataset.year
-                    && (r.item_id || '') === button.dataset.item);
-                return enqueuePcProcess(row ? [row] : rows);
-            }, 'در حال ثبت درخواست...').catch(error => {
-                console.error('PC raster process error:', error);
-                showToast('خطا در ثبت درخواست پردازش', 'error');
-            }));
-        });
-
-        // Tile footprints on the map
-        const mapped = rows.map(row => ({
-            id: row.id,
-            footprint: row.bbox && row.bbox.length === 4
-                ? [
-                    { lat: row.bbox[3], lng: row.bbox[0] },
-                    { lat: row.bbox[3], lng: row.bbox[2] },
-                    { lat: row.bbox[1], lng: row.bbox[2] },
-                    { lat: row.bbox[1], lng: row.bbox[0] },
-                ]
-                : null,
-            baseColor: '#2ecc71',
-        })).filter(item => item.footprint);
-        showFootprintsOnMap(mapped);
-    }
-
-    function enqueuePcProcess(rows) {
-        // Group rows by (layer, year) so the worker merges tiles per layer.
-        const groups = new Map();
-        rows.forEach(row => {
-            const key = `${row.layer}|${row.year ?? ''}`;
-            if (!groups.has(key)) groups.set(key, { layer: row.layer, year: row.year ?? null, item_ids: [] });
-            const entry = groups.get(key);
-            if (row.item_id && !entry.item_ids.includes(row.item_id)) entry.item_ids.push(row.item_id);
-        });
-        const c = AppState.searchCriteria;
-        return fetch(`${API_BASE}/pc-raster/${pcRasterApiPath()}/process`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                north: c.north, south: c.south, east: c.east, west: c.west,
-                selection: [...groups.values()],
-            }),
-        }).then(async response => {
-            const data = await response.json().catch(() => ({}));
-            if (!response.ok || !data.job_id) throw new Error(data.detail || 'خطا در ثبت درخواست');
-            window.location.href = `processing.html?job=${encodeURIComponent(data.job_id)}&source=pcraster`;
-        });
-    }
-
-    async function togglePcPreview(button) {
-        if (activePcPreviewId === button.dataset.id) {
-            MapModule.clearImageOverlays();
-            clearPcPreviewState();
-            return;
-        }
-
-        MapModule.clearImageOverlays();
-        clearPcPreviewState();
-        resetPcPreviewButtons();
-
-        const response = await fetch(`${API_BASE}${button.dataset.url}`);
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const blob = await response.blob();
-        pcPreviewObjectUrl = URL.createObjectURL(blob);
-        const row = currentResults.find(r => r.id === button.dataset.id);
-        const db = row?.display_bounds;
-        const bounds = db
-            ? [[db.south, db.west], [db.north, db.east]]
-            : [[AppState.searchCriteria.south, AppState.searchCriteria.west],
-               [AppState.searchCriteria.north, AppState.searchCriteria.east]];
-        if (!MapModule.toggleImageOverlay(button.dataset.id, pcPreviewObjectUrl, bounds)) {
-            clearPcPreviewState();
-            throw new Error('نمایش پیش‌نمایش ممکن نیست');
-        }
-        activePcPreviewId = button.dataset.id;
-        resetPcPreviewButtons();
-        button.classList.remove('btn-outline-primary');
-        button.classList.add('btn-primary');
-    }
-
-    function resetPcPreviewButtons() {
-        document.querySelectorAll('.pc-preview').forEach(button => {
-            const active = button.dataset.id === activePcPreviewId;
-            button.classList.toggle('btn-primary', active);
-            button.classList.toggle('btn-outline-primary', !active);
-        });
-    }
-
-    function clearPcPreviewState() {
-        if (pcPreviewObjectUrl) URL.revokeObjectURL(pcPreviewObjectUrl);
-        pcPreviewObjectUrl = null;
-        activePcPreviewId = null;
-        resetPcPreviewButtons();
-    }
-
-    // === Sentinel-5P granule results (footprint + metadata only) ===
-
-    function isS5pMode() {
-        return (AppState.searchCriteria.dataset || '') === 'S5P';
-    }
-
-    function renderS5pResults() {
-        MapModule.clearUserLayers();
-        MapModule.clearImageOverlays();
-
-        const rows = currentResults;
-        const countEl = document.getElementById('resultsCount');
-        if (countEl) countEl.textContent = `${toPersianNum(rows.length)} گرانول Sentinel-5P یافت شد`;
-        const badge = document.getElementById('resultsBadge');
-        if (badge) {
-            badge.textContent = toPersianNum(rows.length);
-            badge.style.display = rows.length ? 'inline' : 'none';
-        }
-        document.getElementById('dateFilterRow')?.classList.add('d-none');
-        document.getElementById('osmResultsSummary')?.classList.add('d-none');
-        document.getElementById('resultsSelectionCount').style.display = 'none';
-        const next = document.getElementById('btnGoProcess');
-        if (next) next.style.display = 'none';
-        const pagination = document.getElementById('resultsPagination');
-        if (pagination) pagination.style.display = 'none';
-
-        const thead = document.querySelector('#resultsTable thead');
-        if (thead) thead.innerHTML = '<tr><th>شناسه گرانول</th><th>تاریخ</th><th>حالت</th><th>مدار</th><th>دانلود</th></tr>';
-
-        const resultsHeader = document.querySelector('.results-header .d-flex');
-        document.getElementById('btnS5pDownloadAll')?.remove();
-        if (resultsHeader && rows.length) {
-            const downloadAll = document.createElement('button');
-            downloadAll.type = 'button';
-            downloadAll.id = 'btnS5pDownloadAll';
-            downloadAll.className = 'btn btn-sm btn-outline-success';
-            downloadAll.innerHTML = '<i class="bi bi-file-zip"></i> دانلود همه (ZIP)';
-            downloadAll.addEventListener('click', () => withButtonLoading(
-                downloadAll, () => downloadAllS5p(rows), 'در حال آماده‌سازی...'
-            ).catch(error => {
-                console.error('S5P bulk download error:', error);
-                showToast('خطا در ساخت فایل فشرده Sentinel-5P', 'error');
-            }));
-            resultsHeader.appendChild(downloadAll);
-        }
-
-        const tbody = document.getElementById('resultsTableBody');
-        if (!tbody) return;
-        tbody.innerHTML = rows.length ? rows.map(row => `
-            <tr>
-                <td dir="ltr" class="small">${escapeHtml(row.id || '')}</td>
-                <td>${row.date ? isoToJalaliString(row.date) : '--'}</td>
-                <td dir="ltr">${escapeHtml(row.mode || '--')}</td>
-                <td>${row.orbit ? toPersianNum(row.orbit) : '--'}</td>
-                <td>
-                    <div class="d-flex gap-1">
-                        <a class="btn btn-sm btn-outline-secondary" href="${API_BASE}${escapeHtml(row.download_url || '')}" title="دانلود فایل NetCDF"><i class="bi bi-download"></i></a>
-                    </div>
-                </td>
-            </tr>`).join('') : '<tr class="results-empty"><td colspan="5" class="text-center text-muted py-4">گرانول Sentinel-5P یافت نشد</td></tr>';
-
-        // Swath footprints on the map
-        const mapped = rows.map(row => ({
-            id: row.id,
-            footprint: (row.footprint?.coordinates?.[0] || []).map(([lng, lat]) => ({ lat, lng })),
-            baseColor: '#e67e22',
-        })).filter(item => item.footprint && item.footprint.length >= 3);
-        showFootprintsOnMap(mapped);
-    }
-
-    function downloadAllS5p(rows) {
-        return fetch(`${API_BASE}/s5p/download-zip`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                item_ids: rows.map(row => row.id),
-                product: AppState.searchCriteria.s5pProduct || 'no2',
-            }),
-        }).then(async response => {
-            if (!response.ok) {
-                const data = await response.json().catch(() => ({}));
-                throw new Error(data.detail || 'خطا در ساخت فایل فشرده');
-            }
-            const blob = await response.blob();
-            const url = URL.createObjectURL(blob);
-            const link = document.createElement('a');
-            link.href = url;
-            link.download = 'S5P_granules.zip';
-            document.body.appendChild(link);
-            link.click();
-            link.remove();
-            setTimeout(() => URL.revokeObjectURL(url), 5000);
-        });
-    }
-
     // === GEH (Google Earth Historical Imagery) results rendering ===
 
     let gehActivePreviewId = null;
@@ -2274,10 +1969,14 @@ tbody.innerHTML = currentResults.map(item => `
     function showBandDownloadModal(sceneId) {
         const dataset = AppState.searchCriteria.dataset || '';
         const params = `scene_id=${encodeURIComponent(sceneId)}&dataset=${encodeURIComponent(dataset)}`;
+        const linksBase = dataset === 'WORLDCOVER' ? '/pc-raster/worldcover/download-links'
+            : dataset === 'JRC_GSW' ? '/pc-raster/jrc-gsw/download-links'
+            : dataset === 'S5P' ? '/s5p/download-links'
+            : '/landsat/download-links';
 
         showToast('در حال دریافت لینک‌های دانلود...', 'info');
 
-        return fetch(`${API_BASE}/landsat/download-links?${params}`)
+        return fetch(`${API_BASE}${linksBase}?${params}`)
             .then(async res => {
                 // Surface the backend's own explanation (e.g. SAS throttling)
                 // instead of a generic "no links found" message.

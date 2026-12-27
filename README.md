@@ -148,9 +148,10 @@ shahrkavi/
 | `POST /landsat/process` | اجرای پردازش تصویر |
 | `GET /landsat/jobs/{id}` | وضعیت job |
 | `GET /pc-raster/{dataset}/search` | جستجوی کاشیهای WorldCover / JRC GSW |
-| `POST /pc-raster/{dataset}/process` | برش و ادغام رستر در صف پردازش |
+| `POST /pc-raster/process` | برش و ادغام رستر در صف پردازش |
 | `GET /pc-raster/jobs/{id}` | وضعیت job رستر |
 | `GET /s5p/search` | جستجوی گرانولهای Sentinel-5P |
+| `POST /s5p/process` | شبکه‌بندی، برش و ادغام Sentinel-5P در صف پردازش |
 | `GET /osm/search-layers` | جستجوی OSM |
 | `GET /weather/search` | جستجوی هواشناسی |
 

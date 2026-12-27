@@ -686,8 +686,6 @@ const SearchModule = (() => {
                     AppState.trafficInfo = criteria.dataset === 'TRAFFIC_COUNTER' ? { ...response, resolution: criteria.resolution } : null;
                     AppState.demInfo = response.dem || null;
                     AppState.ghsInfo = response.ghs || null;
-                    AppState.pcRasterInfo = response.pc_raster || null;
-                    AppState.s5pInfo = response.s5p || null;
                     AppState.gehInfo = response.geh || null;
                     AppState.gehResults = response.data || [];
 
