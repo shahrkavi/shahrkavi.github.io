@@ -35,8 +35,9 @@ const DatasetsModule = (() => {
         { id: 'TRAFFIC_COUNTER', name: 'شمارنده‌های ترافیکی', info: 'نقاط مکانی | رکوردهای روزانه و ساعتی ترافیک', category: 'سری زمانی' },
     ];
 
-    // Families that expose cloud-cover metadata (per-planetary-computer)
-    const CLOUD_CAPABLE = new Set(['L4', 'L5', 'L7', 'L8', 'L9', 'S2']);
+    // Families that expose cloud-cover metadata (per-planetary-computer;
+    // S5P cloud is computed from the granule data)
+    const CLOUD_CAPABLE = new Set(['L4', 'L5', 'L7', 'L8', 'L9', 'S2', 'S5P']);
 
     // Datasets that skip the query step and use a specialized flow
     const SKIPS_QUERY = new Set(['DEM', 'OVT']);
@@ -78,7 +79,7 @@ const DatasetsModule = (() => {
         'GHS_BUILT_V': ['built_v'],
         'WORLDCOVER': ['map'],
         'JRC_GSW': ['occurrence', 'recurrence', 'seasonality', 'change', 'extent', 'transitions'],
-        'S5P': ['no2', 'so2', 'o3', 'o3-tcl', 'co', 'hcho', 'ch4', 'cloud', 'aer-ai'],
+        'S5P': ['no2', 'so2', 'o3', 'co', 'ch4', 'hcho'],
         'OSM': [],
         'OVT': [],
         'WTH': [],
@@ -132,26 +133,9 @@ const DatasetsModule = (() => {
         'no2': 'دی‌اکسید نیتروژن (NO₂)',
         'so2': 'دی‌اکسید گوگرد (SO₂)',
         'o3': 'ازن کل (O₃)',
-        'o3-tcl': 'ازن تروپوسفری (O₃ TCL)',
         'co': 'مونوکسید کربن (CO)',
-        'hcho': 'فرمالدهید (HCHO)',
         'ch4': 'متان (CH₄)',
-        'cloud': 'ابر (Cloud Fraction)',
-        'aer-ai': 'شاخص اروسول (Aerosol Index)',
-        'nitrogendioxide_tropospheric_column': 'ستون تروپوسفری NO₂',
-        'nitrogendioxide_total_column': 'ستون کل NO₂',
-        'sulfurdioxide_total_vertical_column': 'ستون کل SO₂',
-        'ozone_total_vertical_column': 'ستون کل O₃',
-        'ozone_tropospheric_vertical_column': 'ستون تروپوسفری O₃',
-        'carbonmonoxide_total_column': 'ستون کل CO',
-        'carbonmonoxide_total_column_precision': 'دقت ستون CO',
-        'formaldehyde_tropospheric_vertical_column': 'ستون تروپوسفری HCHO',
-        'methane_mixing_ratio': 'نسبت اختلاط CH₄',
-        'cloud_fraction': 'کسر ابر',
-        'cloud_albedo': 'آلبدوی ابر',
-        'cloud_top_pressure': 'فشار بالای ابر',
-        'absorbing_aerosol_index': 'شاخص اروسول جذبی',
-        'qa_value': 'کیفیت پیکسل (QA)',
+        'hcho': 'فرمالدهید (HCHO)',
     };
 
     let openCategoryId = null;
@@ -508,7 +492,6 @@ const DatasetsModule = (() => {
         const ghsSection = document.getElementById('ghsYearSection');
         const gehSection = document.getElementById('gehSection');
         const trafficResSection = document.getElementById('trafficResolutionSection');
-        const s5pSection = document.getElementById('s5pProductSection');
         const worldcoverSection = document.getElementById('worldcoverYearSection');
         const jrcLayerSection = document.getElementById('jrcLayerSection');
         if (!cloudSection) return;
@@ -522,7 +505,6 @@ const DatasetsModule = (() => {
             if (ghsSection) ghsSection.style.display = 'none';
             if (gehSection) gehSection.style.display = 'none';
             if (trafficResSection) trafficResSection.style.display = 'none';
-            if (s5pSection) s5pSection.style.display = 'none';
             if (worldcoverSection) worldcoverSection.style.display = 'none';
             if (jrcLayerSection) jrcLayerSection.style.display = 'none';
             return;
@@ -536,7 +518,6 @@ const DatasetsModule = (() => {
         const isTraffic = datasetId === 'TRAFFIC_COUNTER';
         const isGhs = datasetId?.startsWith('GHS_');
         const isGeh = datasetId === 'GEH' || datasetId === 'ESRI_WB';
-        const isS5p = datasetId === 'S5P';
         const isWorldcover = datasetId === 'WORLDCOVER';
         const isJrc = datasetId === 'JRC_GSW';
         const isStaticRaster = isGhs || isWorldcover || isJrc;
@@ -549,7 +530,7 @@ const DatasetsModule = (() => {
         }
         const supportsCloud = CLOUD_CAPABLE.has(datasetId);
 
-        const noCloud = isOsm || isWeather || isDem || isStaticRaster || isOvt || isEarthquake || isGeh || isTraffic || isS5p;
+        const noCloud = isOsm || isWeather || isDem || isStaticRaster || isOvt || isEarthquake || isGeh || isTraffic;
         cloudSection.style.display = noCloud ? 'none' : (supportsCloud ? 'block' : 'none');
         if (cloudNote) {
             cloudNote.style.display = noCloud ? 'none' : (supportsCloud ? 'none' : 'block');
@@ -564,7 +545,6 @@ const DatasetsModule = (() => {
         if (ghsSection) ghsSection.style.display = isGhs ? 'block' : 'none';
         if (gehSection) gehSection.style.display = isGeh ? 'block' : 'none';
         if (trafficResSection) trafficResSection.style.display = isTraffic ? 'block' : 'none';
-        if (s5pSection) s5pSection.style.display = isS5p ? 'block' : 'none';
         if (worldcoverSection) worldcoverSection.style.display = isWorldcover ? 'block' : 'none';
         if (jrcLayerSection) jrcLayerSection.style.display = isJrc ? 'block' : 'none';
         if (isGhs && typeof SearchModule !== 'undefined' && SearchModule.loadGhsYears) SearchModule.loadGhsYears();

@@ -150,7 +150,8 @@ shahrkavi/
 | `GET /pc-raster/{dataset}/search` | جستجوی کاشیهای WorldCover / JRC GSW |
 | `POST /pc-raster/process` | برش و ادغام رستر در صف پردازش |
 | `GET /pc-raster/jobs/{id}` | وضعیت job رستر |
-| `GET /s5p/search` | جستجوی گرانولهای Sentinel-5P |
+| `GET /s5p/search` | جستجوی عبورهای Sentinel-5P (فیلتر ابر/داده معتبر) |
+| `GET /s5p/geotiff` | GeoTIFF ژئومرجع‌شده (EPSG:4326) یک باند |
 | `POST /s5p/process` | شبکه‌بندی، برش و ادغام Sentinel-5P در صف پردازش |
 | `GET /osm/search-layers` | جستجوی OSM |
 | `GET /weather/search` | جستجوی هواشناسی |

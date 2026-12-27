@@ -618,8 +618,7 @@ const ApiService = (() => {
         const params = new URLSearchParams({
             north: criteria.north, south: criteria.south, east: criteria.east, west: criteria.west,
             dateFrom: criteria.dateFrom, dateTo: criteria.dateTo,
-            product: criteria.s5pProduct || 'no2',
-            mode: criteria.s5pMode || 'all',
+            cloudMax: criteria.cloudMax !== undefined ? criteria.cloudMax : 100,
         });
         return fetch(`${API_BASE}/s5p/search?${params}`)
             .then(response => response.json().then(data => {

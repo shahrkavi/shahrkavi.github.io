@@ -1,15 +1,27 @@
-"""Sentinel-5P Level-2 (NetCDF) granule search, download and crop endpoints.
+"""Sentinel-5P Level-2 (NetCDF) — standard scene flow.
 
-Follows the standard scene flow used by Landsat/Sentinel: search returns
-selectable granule "scenes" with swath footprints, the download modal links
-the raw NetCDF files on Microsoft's servers, and the process tab grids,
-merges and crops the selected variables (bands) through the queued job system
-onto the processing page.
+Scene model: one orbit pass = one scene (like a Landsat granule); the gas
+products (NO2, SO2, O3, CO, CH4, HCHO) are its "bands". The download popup
+offers each band's raw NetCDF on Microsoft's servers plus a georeferenced
+GeoTIFF; the process tab grids/merges/crops the selected bands through the
+queued job system onto the processing page.
+
+Reading data: variables are pulled from the remote granules with GDAL
+``/vsicurl`` range reads (sub-second per array on Linux) — the full-orbit
+OFFL files are 0.6-1 GB and are never downloaded wholesale. Windows dev
+boxes (no userfaultfd) fall back to streaming downloads automatically.
+
+Output contract for every produced raster: EPSG:4326 with a real affine
+transform, a nodata value, a band description, and at least one valid pixel
+(an all-nodata grid is never written; the job reports it instead).
 """
 
+import re
 import tempfile
+import threading
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -23,6 +35,7 @@ from pydantic import BaseModel, Field
 
 from jobqueue import JobQueue
 from landsat import fetch_all_stac_items, sign_asset_url, stac_request, _get_http_session
+from pc_common import VSICURL_ENV
 
 router = APIRouter()
 DOWNLOAD_DIR = Path(__file__).resolve().parent / "downloads"
@@ -30,46 +43,48 @@ DOWNLOAD_DIR = Path(__file__).resolve().parent / "downloads"
 JOBS = JobQueue(lambda job_id, payload: _run_job(job_id, payload), "s5p-worker")
 
 S5P_COLLECTION = "sentinel-5p-l2-netcdf"
-SEARCH_LIMIT = 500
+SEARCH_LIMIT = 100
+DEFAULT_LIMIT = 25
+METRIC_WORKERS = 6
 
-# Sentinel-5P L2 products exposed by the app (the atmospheric trace gases;
-# the VIIRS/NPP auxiliary cloud masks are intentionally excluded).
-S5P_PRODUCTS = {
+# The main gas products ("bands"). Verified against the published granules.
+S5P_BANDS = ["no2", "so2", "o3", "co", "ch4", "hcho"]
+
+BAND_LABELS = {
     "no2": "دی‌اکسید نیتروژن (NO₂)",
     "so2": "دی‌اکسید گوگرد (SO₂)",
     "o3": "ازن کل (O₃)",
-    "o3-tcl": "ازن تروپوسفری (O₃ TCL)",
     "co": "مونوکسید کربن (CO)",
-    "hcho": "فرمالدهید (HCHO)",
     "ch4": "متان (CH₄)",
-    "cloud": "ابر (Cloud Fraction)",
-    "aer-ai": "شاخص اروسول (Aerosol Index)",
+    "hcho": "فرمالدهید (HCHO)",
 }
 
-S5P_MODES = {
-    "NRTI": "نزدیک به زمان واقعی (NRTI)",
-    "OFFL": "پردازش آفلاین (OFFL)",
-    "RPRO": "پردازش مجدد (RPRO)",
+# Main variable per band (first with data wins), probe-verified names only.
+BAND_VARIABLES = {
+    "no2": ["nitrogendioxide_tropospheric_column"],
+    "so2": ["sulfurdioxide_total_vertical_column"],
+    "o3": ["ozone_total_vertical_column"],
+    "co": ["carbonmonoxide_total_column", "carbonmonoxide_total_column_corrected"],
+    "ch4": ["methane_mixing_ratio", "methane_mixing_ratio_bias_corrected"],
+    "hcho": ["formaldehyde_tropospheric_vertical_column"],
 }
 
-# "Bands" for the crop process = the main variables of each product's
-# PRODUCT group in the NetCDF file (verified against the published files;
-# qa_value is the per-pixel quality flag). Variables missing from a granule
-# are skipped by the worker and listed in the job message.
-S5P_VARIABLES = {
-    "no2": ["nitrogendioxide_tropospheric_column", "nitrogendioxide_total_column", "qa_value"],
-    "so2": ["sulfurdioxide_total_vertical_column", "qa_value"],
-    "o3": ["ozone_total_vertical_column", "qa_value"],
-    "o3-tcl": ["ozone_tropospheric_vertical_column", "qa_value"],
-    "co": ["carbonmonoxide_total_column", "carbonmonoxide_total_column_precision", "qa_value"],
-    "hcho": ["formaldehyde_tropospheric_vertical_column", "qa_value"],
-    "ch4": ["methane_mixing_ratio", "qa_value"],
-    "cloud": ["cloud_fraction", "cloud_albedo", "cloud_top_pressure", "qa_value"],
-    "aer-ai": ["absorbing_aerosol_index", "qa_value"],
-}
+# Cloud-fraction sources inside a gas granule (for the cloud-coverage
+# slider), most specific first. CO granules carry none -> fail open.
+CLOUD_VARIABLES = [
+    "SUPPORT_DATA/INPUT_DATA/cloud_fraction_crb",
+    "SUPPORT_DATA/INPUT_DATA/cloud_fraction_VIIRS_NIR_IFOV",
+]
 
-# netCDF default fill for float32; also used as the output nodata value.
+# netCDF default fill for float32; also the output nodata value.
 NC_FILL = 9.969209968386869e36
+PASS_ID_RE = re.compile(r"^S5P_ORBIT_(\d+)_(\d{8})$")
+MODE_RANK = {"OFFL": 3, "RPRO": 2, "NRTI": 1}
+
+_GEO_TIFF_SEMAPHORE = threading.Semaphore(2)
+_METRICS_CACHE: Dict[str, tuple] = {}
+_METRICS_CACHE_LOCK = threading.Lock()
+_METRICS_CACHE_MAX = 2000
 
 
 class ProcessRequest(BaseModel):
@@ -94,146 +109,451 @@ def _validate_bounds(north: float, south: float, east: float, west: float) -> No
         raise HTTPException(status_code=400, detail="محدوده جغرافیایی نامعتبر است")
 
 
-def _granule_scene(item: dict, product: str,
-                   bounds: Tuple[float, float, float, float]) -> dict:
-    props = item.get("properties", {})
-    item_id = item.get("id", "")
-    bbox = item.get("bbox") or [0, 0, 0, 0]
+# === Remote granule reading ===
 
+class _GranuleReader:
+    """Reads //PRODUCT variables of a remote NetCDF granule.
+
+    Primary path is GDAL ``/vsicurl`` range reads. If that is unavailable
+    (Windows dev kernels), fall back to one streaming download per granule.
+    """
+
+    def __init__(self, href: str, allow_download_fallback: bool = True):
+        self.href = sign_asset_url(href)
+        self.allow_fallback = allow_download_fallback
+        self.mode = "vsicurl"
+        self.tmp: Optional[Path] = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.tmp:
+            try:
+                self.tmp.unlink()
+            except OSError:
+                pass
+        return False
+
+    def _download(self) -> None:
+        session = _get_http_session()
+        response = session.get(self.href, stream=True, timeout=(30, 1800))
+        response.raise_for_status()
+        fd, name = tempfile.mkstemp(suffix=".nc")
+        self.tmp = Path(name)
+        import os
+        with os.fdopen(fd, "wb") as handle:
+            for chunk in response.iter_content(chunk_size=1 << 20):
+                if chunk:
+                    handle.write(chunk)
+        response.close()
+        self.mode = "download"
+
+    def read(self, sub: str) -> Optional[np.ndarray]:
+        """Read a variable by its path below //PRODUCT (None if absent)."""
+        for attempt in range(2):
+            try:
+                if self.mode == "vsicurl":
+                    uri = f'netcdf:"/vsicurl/{self.href}"://PRODUCT/{sub}'
+                    with rasterio.Env(**VSICURL_ENV):
+                        with rasterio.open(uri) as ds:
+                            return ds.read(1)
+                uri = f'netcdf:"{self.tmp}"://PRODUCT/{sub}'
+                with rasterio.open(uri) as ds:
+                    return ds.read(1)
+            except Exception:
+                if attempt == 0 and self.mode == "vsicurl" and self.allow_fallback:
+                    self._download()
+                    continue
+                return None
+        return None
+
+
+def _valid_mask(data: Optional[np.ndarray]) -> Optional[np.ndarray]:
+    if data is None:
+        return None
+    arr = np.asarray(data, dtype="float64")
+    return np.isfinite(arr) & (np.abs(arr) < 1e30)
+
+
+def _pass_metrics(href: str, bounds: Tuple[float, float, float, float]) -> Tuple[Optional[float], Optional[float]]:
+    """(cloud fraction %, valid-data coverage %) of a granule over the AOI.
+
+    Both are None when the granule cannot be read (fail open: the row is kept
+    and unfiltered). Coverage is None when no pixels fall inside the AOI.
+    """
+    cache_key = f"{href}|{bounds[0]:.2f},{bounds[1]:.2f},{bounds[2]:.2f},{bounds[3]:.2f}"
+    with _METRICS_CACHE_LOCK:
+        cached = _METRICS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    cloud_pct = None
+    coverage_pct = None
+    try:
+        with _GranuleReader(href) as reader:
+            lat = reader.read("latitude")
+            lon = reader.read("longitude")
+            if lat is None or lon is None:
+                return None, None
+            west, south, east, north = bounds
+            inside = (lon >= west) & (lon <= east) & (lat >= south) & (lat <= north)
+            inside &= np.isfinite(lat) & np.isfinite(lon)
+            total_inside = int(inside.sum())
+            if total_inside == 0:
+                coverage_pct = 0.0
+            else:
+                for var in CLOUD_VARIABLES:
+                    data = reader.read(var)
+                    valid = _valid_mask(data)
+                    if valid is not None:
+                        values = np.asarray(data, dtype="float64")[inside & valid]
+                        if values.size:
+                            cloud_pct = round(float(values.mean()) * 100, 1)
+                        break
+                for var in BAND_VARIABLES.get("no2", []):
+                    data = reader.read(var)
+                    valid = _valid_mask(data)
+                    if valid is not None:
+                        coverage_pct = round(100 * float((inside & valid).sum()) / total_inside, 1)
+                        break
+    except Exception:
+        pass
+
+    result = (cloud_pct, coverage_pct)
+    with _METRICS_CACHE_LOCK:
+        if len(_METRICS_CACHE) >= _METRICS_CACHE_MAX:
+            _METRICS_CACHE.clear()
+        _METRICS_CACHE[cache_key] = result
+    return result
+
+
+# === Pass model ===
+# A "pass" is one orbit crossing: all gas granules of the same orbit and day,
+# one per band. When several processing modes exist for a band the best one
+# wins (OFFL final quality first).
+
+def _group_passes(items: List[dict]) -> List[dict]:
+    passes: Dict[str, dict] = {}
+    for item in items:
+        props = item.get("properties") or {}
+        product = str(props.get("s5p:product_name", "")).lower()
+        if product not in S5P_BANDS:
+            continue
+        orbit = props.get("sat:absolute_orbit")
+        start = props.get("start_datetime") or props.get("datetime") or ""
+        if orbit is None or not start:
+            continue
+        day = start[:10].replace("-", "")
+        pass_id = f"S5P_ORBIT_{orbit}_{day}"
+        entry = passes.setdefault(pass_id, {
+            "id": pass_id, "orbit": orbit, "date": start[:10],
+            "start_datetime": start, "end_datetime": props.get("end_datetime") or start,
+            "granules": {}, "bbox": None,
+        })
+        mode = str(props.get("s5p:processing_mode", "NRTI"))
+        current = entry["granules"].get(product)
+        if current is None or MODE_RANK.get(mode, 0) > MODE_RANK.get(
+                str((current.get("properties") or {}).get("s5p:processing_mode", "NRTI")), 0):
+            entry["granules"][product] = item
+        bbox = item.get("bbox")
+        if bbox and len(bbox) == 4:
+            if entry["bbox"] is None:
+                entry["bbox"] = list(bbox)
+            else:
+                b = entry["bbox"]
+                entry["bbox"] = [min(b[0], bbox[0]), min(b[1], bbox[1]),
+                                 max(b[2], bbox[2]), max(b[3], bbox[3])]
+        entry["end_datetime"] = max(entry["end_datetime"], props.get("end_datetime") or start)
+    return sorted(passes.values(), key=lambda p: p["start_datetime"], reverse=True)
+
+
+def _resolve_pass(pass_id: str) -> dict:
+    """Resolve a pass id back to its per-band STAC items (stateless)."""
+    match = PASS_ID_RE.match(pass_id)
+    if not match:
+        raise HTTPException(status_code=400, detail="شناسه صحنه Sentinel-5P نامعتبر است")
+    orbit, day = match.group(1), match.group(2)
+    day_iso = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+
+    body = {
+        "collections": [S5P_COLLECTION],
+        "limit": SEARCH_LIMIT,
+        "filter": {"op": "and", "args": [
+            {"op": "=", "args": [{"property": "sat:absolute_orbit"}, int(orbit)]},
+            {"op": "in", "args": [{"property": "s5p:product_name"}, S5P_BANDS]},
+        ]},
+        "filter-lang": "cql2-json",
+        "datetime": f"{day_iso}T00:00:00Z/{day_iso}T23:59:59Z",
+    }
+    items, _ = fetch_all_stac_items(body, SEARCH_LIMIT)
+    for entry in _group_passes(items):
+        if entry["id"] == pass_id:
+            return entry
+    raise HTTPException(status_code=404, detail="صحنه Sentinel-5P یافت نشد")
+
+
+def _pass_scene(entry: dict, bounds: Tuple[float, float, float, float],
+                cloud_pct: Optional[float], coverage_pct: Optional[float]) -> dict:
+    bbox = entry["bbox"] or [0, 0, 0, 0]
     lng = (bbox[0] + bbox[2]) / 2 if len(bbox) == 4 else 0
     lat = (bbox[1] + bbox[3]) / 2 if len(bbox) == 4 else 0
 
     footprint = []
-    geom = item.get("geometry") or {}
-    coords = geom.get("coordinates") or [[]]
-    if coords:
-        ring = coords[0][0] if geom.get("type") == "MultiPolygon" else coords[0]
-        for coord in ring or []:
-            if len(coord) >= 2:
-                footprint.append({"lat": coord[1], "lng": coord[0]})
-
-    start = props.get("start_datetime") or props.get("datetime") or ""
-    date = (start or "")[:10] or (props.get("datetime") or "")[:10]
-
-    assets = item.get("assets") or {}
-    total_bytes = sum((asset.get("file:bytes") or 0) for asset in assets.values())
-    size_str = f"{total_bytes / (1024 * 1024):.1f} مگابایت" if total_bytes else "نامشخص"
+    for item in entry["granules"].values():
+        geom = item.get("geometry") or {}
+        coords = geom.get("coordinates") or [[]]
+        if coords:
+            ring = coords[0][0] if geom.get("type") == "MultiPolygon" else coords[0]
+            for coord in ring or []:
+                if len(coord) >= 2:
+                    footprint.append({"lat": coord[1], "lng": coord[0]})
+        if footprint:
+            break
 
     west, south, east, north = bounds
     if len(bbox) == 4:
         inter = max(0.0, min(bbox[2], east) - max(bbox[0], west)) * \
             max(0.0, min(bbox[3], north) - max(bbox[1], south))
         aoi = (east - west) * (north - south)
-        coverage = round(100 * inter / aoi, 1) if aoi else 0
+        bbox_cover = round(100 * inter / aoi, 1) if aoi else 0
     else:
-        coverage = 0
+        bbox_cover = 0
 
     return {
-        "id": item_id,
+        "id": entry["id"],
         "satellite": "Sentinel-5P L2",
         "satelliteCode": "S5P",
-        "fullName": f"Sentinel-5P TROPOMI {str(props.get('s5p:product_name', product)).upper()}",
+        "fullName": f"Sentinel-5P TROPOMI (مدار {entry['orbit']})",
         "resolution": "حدود ۵.۵ کیلومتر",
-        "date": date,
-        "cloudCover": 0,
-        "cloudCategory": "low",
+        "date": entry["date"],
+        "cloudCover": int(round(cloud_pct)) if cloud_pct is not None else 0,
+        "cloudCategory": "high" if (cloud_pct or 0) > 50 else "mid" if (cloud_pct or 0) > 20 else "low",
         "lat": round(lat, 4),
         "lng": round(lng, 4),
         "footprint": footprint,
         "thumbnail": "",
         "tilejson": "",
-        "path": str(props.get("sat:absolute_orbit", "")),
-        "row": str(props.get("s5p:processing_mode", "")),
-        "size": size_str,
+        "path": str(entry["orbit"]),
+        "row": f"{len(entry['granules'])} باند",
+        "size": "نامشخص",
         "quality": "10.0",
-        "coveragePercent": coverage,
-        "bands": list(S5P_VARIABLES.get(product, ["qa_value"])),
+        "coveragePercent": coverage_pct if coverage_pct is not None else bbox_cover,
+        "bands": sorted(entry["granules"].keys(), key=S5P_BANDS.index),
     }
 
+
+# === Grid/merge/crop engine ===
+
+def _grid_variable(entries: List[Tuple[str, str]],  # (href, band) granules
+                   bounds: Tuple[float, float, float, float]) -> Optional[Tuple[np.ndarray, "rasterio.Affine", int]]:
+    """Grid the main variable of the given granules onto an EPSG:4326 grid.
+
+    ``entries`` is a list of (href, band); the first variable with data wins
+    per band. Returns (grid, transform, valid_count) or None.
+    """
+    west, south, east, north = bounds
+    res = max(0.01, max(east - west, north - south) / 1000)
+    width = max(1, int(round((east - west) / res)))
+    height = max(1, int(round((north - south) / res)))
+    transform = rasterio.Affine(res, 0.0, west, 0.0, -res, north)
+
+    sums = np.zeros((height, width), dtype="float64")
+    counts = np.zeros((height, width), dtype="uint32")
+
+    for href, band in entries:
+        with _GranuleReader(href) as reader:
+            lat = reader.read("latitude")
+            lon = reader.read("longitude")
+            if lat is None or lon is None:
+                continue
+            rows = ((north - lat) / res).astype("int64")
+            cols = ((lon - west) / res).astype("int64")
+            inside = (rows >= 0) & (rows < height) & (cols >= 0) & (cols < width)
+            inside &= np.isfinite(lat) & np.isfinite(lon)
+            for var in BAND_VARIABLES.get(band, []):
+                data = reader.read(var)
+                valid = _valid_mask(data)
+                if valid is None:
+                    continue
+                use = inside & valid
+                if not use.any():
+                    continue  # try the fallback variable
+                np.add.at(sums, (rows[use], cols[use]), np.asarray(data, dtype="float64")[use])
+                np.add.at(counts, (rows[use], cols[use]), 1)
+                break
+
+    valid_count = int((counts > 0).sum())
+    if valid_count == 0:
+        return None
+    out = np.full((height, width), NC_FILL, dtype="float32")
+    has = counts > 0
+    out[has] = (sums[has] / counts[has]).astype("float32")
+    return out, transform, valid_count
+
+
+def _write_grid(path: Path, grid: np.ndarray, transform, band: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with rasterio.open(
+        path, "w", driver="GTiff", height=grid.shape[0], width=grid.shape[1],
+        count=1, dtype="float32", crs="EPSG:4326", transform=transform,
+        nodata=NC_FILL, compress="deflate", tiled=True,
+    ) as dst:
+        dst.write(grid, 1)
+        dst.set_band_description(1, band)
+    return path
+
+
+# === Routes ===
 
 @router.get("/search")
 def search_s5p(
     north: float = Query(...), south: float = Query(...),
     east: float = Query(...), west: float = Query(...),
     dateFrom: str = Query(...), dateTo: str = Query(...),
-    product: str = Query("all"),
-    mode: str = Query("all"),
-    limit: int = Query(200, ge=1, le=SEARCH_LIMIT),
+    cloudMax: int = Query(100, ge=0, le=100),
+    limit: int = Query(DEFAULT_LIMIT, ge=1, le=SEARCH_LIMIT),
 ):
     _validate_bounds(north, south, east, west)
-
-    product = product.lower()
-    if product != "all" and product not in S5P_PRODUCTS:
-        raise HTTPException(status_code=400, detail="محصول Sentinel-5P نامعتبر است")
-    mode = mode.upper()
-    if mode != "ALL" and mode not in S5P_MODES:
-        raise HTTPException(status_code=400, detail="حالت پردازش Sentinel-5P نامعتبر است")
     if not dateFrom or not dateTo or dateFrom > dateTo:
         raise HTTPException(status_code=400, detail="بازه زمانی نامعتبر است")
-
-    filters = []
-    if product != "all":
-        filters.append({"op": "=", "args": [{"property": "s5p:product_name"}, product]})
-    else:
-        filters.append({"op": "in", "args": [{"property": "s5p:product_name"}, list(S5P_PRODUCTS)]})
-    if mode != "ALL":
-        filters.append({"op": "=", "args": [{"property": "s5p:processing_mode"}, mode]})
 
     body = {
         "collections": [S5P_COLLECTION],
         "bbox": [west, south, east, north],
         "datetime": f"{dateFrom}T00:00:00Z/{dateTo}T23:59:59Z",
-        "limit": limit,
-        "filter": {"op": "and", "args": filters} if len(filters) > 1 else filters[0],
+        "limit": SEARCH_LIMIT,
+        "filter": {"op": "in", "args": [{"property": "s5p:product_name"}, S5P_BANDS]},
         "filter-lang": "cql2-json",
     }
-    items, _ = fetch_all_stac_items(body, limit)
+    items, _ = fetch_all_stac_items(body, SEARCH_LIMIT)
+    passes = _group_passes(items)[:limit]
+
+    # Metrics decide "valuable results": passes with no valid data over the
+    # AOI are dropped, cloudy passes are filtered by the cloud slider.
+    def metric(entry):
+        for band in ("no2", "hcho", "so2", "o3", "co", "ch4"):
+            item = entry["granules"].get(band)
+            if item is not None:
+                href = (item.get("assets") or {}).get(band, {}).get("href")
+                if href:
+                    return entry, _pass_metrics(href, (west, south, east, north))
+        return entry, (None, None)
 
     rows = []
-    for item in items:
-        item_product = str((item.get("properties") or {}).get("s5p:product_name", product)).lower()
-        rows.append(_granule_scene(item, item_product, (west, south, east, north)))
+    with ThreadPoolExecutor(max_workers=METRIC_WORKERS) as pool:
+        for entry, (cloud_pct, coverage_pct) in pool.map(metric, passes):
+            if coverage_pct is not None and coverage_pct <= 0:
+                continue
+            if cloud_pct is not None and cloud_pct > cloudMax:
+                continue
+            rows.append(_pass_scene(entry, (west, south, east, north), cloud_pct, coverage_pct))
 
     return {
         "success": True,
         "data": rows,
         "total": len(rows),
-        "message": f"{len(rows)} گرانول Sentinel-5P یافت شد" if rows else "گرانول Sentinel-5P یافت نشد",
+        "message": f"{len(rows)} صحنه Sentinel-5P یافت شد" if rows
+        else "صحنه Sentinel-5P با داده معتبر در این محدوده یافت نشد",
     }
 
 
 @router.get("/download-links")
 def download_links(scene_id: str = Query(...)):
-    """Raw, SAS-signed Microsoft URL of the granule's NetCDF file."""
-    item = _fetch_item(scene_id)
-    product = _product_of(item)
-    href = (item.get("assets") or {}).get(product, {}).get("href")
-    if not href:
-        raise HTTPException(status_code=404, detail="فایل NetCDF برای این محصول یافت نشد")
-    filename = str(href).split("/")[-1].split("?")[0]
+    """Raw NetCDF + georeferenced GeoTIFF links for each band of a pass."""
+    entry = _resolve_pass(scene_id)
+    links = []
+    for band, item in sorted(entry["granules"].items(), key=lambda kv: S5P_BANDS.index(kv[0])):
+        href = (item.get("assets") or {}).get(band, {}).get("href")
+        if not href:
+            continue
+        filename = str(href).split("/")[-1].split("?")[0]
+        label = BAND_LABELS.get(band, band)
+        links.append({
+            "band": band,
+            "label": f"{label} — NetCDF خام",
+            "url": sign_asset_url(href),
+            "filename": filename,
+        })
+        links.append({
+            "band": band,
+            "label": f"{label} — GeoTIFF ژئومرجع‌شده",
+            "url": f"/s5p/geotiff?scene_id={scene_id}&band={band}",
+            "filename": f"S5P_{band}_{scene_id}.tif",
+        })
+    if not links:
+        raise HTTPException(status_code=404, detail="فایلی برای دانلود یافت نشد")
     return JSONResponse(content={
         "success": True,
         "scene_id": scene_id,
-        "links": [{
-            "band": product,
-            "label": S5P_PRODUCTS.get(product, product),
-            "url": sign_asset_url(href),
-            "filename": filename,
-        }],
-        "total": 1,
+        "links": links,
+        "total": len(links),
         "skipped": [],
     })
 
 
+@router.get("/geotiff")
+def download_geotiff(
+    scene_id: str = Query(...), band: str = Query(...),
+    north: Optional[float] = Query(None), south: Optional[float] = Query(None),
+    east: Optional[float] = Query(None), west: Optional[float] = Query(None),
+):
+    """Georeferenced (EPSG:4326) GeoTIFF of one band of one pass."""
+    band = band.lower()
+    if band not in S5P_BANDS:
+        raise HTTPException(status_code=400, detail="باند Sentinel-5P نامعتبر است")
+    entry = _resolve_pass(scene_id)
+    item = entry["granules"].get(band)
+    href = (item.get("assets") or {}).get(band, {}).get("href") if item else None
+    if not href:
+        raise HTTPException(status_code=404, detail="فایل این باند یافت نشد")
+
+    bounds = None
+    if None not in (north, south, east, west):
+        _validate_bounds(north, south, east, west)
+        bounds = (west, south, east, north)
+    else:
+        bbox = entry["bbox"] or item.get("bbox") or [-180, -90, 180, 90]
+        bounds = (bbox[0], bbox[1], bbox[2], bbox[3])
+
+    cache_name = (f"s5p_{scene_id}_{band}_"
+                  + "_".join(f"{value:.2f}" for value in bounds)
+                  + f"_{uuid.uuid4().hex[:6]}.tif")
+    out_path = DOWNLOAD_DIR / cache_name
+
+    acquired = _GEO_TIFF_SEMAPHORE.acquire(timeout=90)
+    if not acquired:
+        raise HTTPException(status_code=503, detail="صف ساخت GeoTIFF شلوغ است؛ لطفاً کمی بعد تلاش کنید")
+    try:
+        result = _grid_variable([(href, band)], bounds)
+        if result is None:
+            raise HTTPException(
+                status_code=404,
+                detail="داده معتبری برای این باند در محدوده یافت نشد (پاس ماهواره بدون بازیابی معتبر)",
+            )
+        grid, transform, _ = result
+        _write_grid(out_path, grid, transform, band)
+    finally:
+        _GEO_TIFF_SEMAPHORE.release()
+
+    return FileResponse(out_path, media_type="image/tiff", filename=f"S5P_{band}.tif")
+
+
 @router.post("/process")
 def enqueue_process(request: ProcessRequest):
-    """Enqueue a grid/merge/crop job for the selected granules and variables.
+    """Grid/merge/crop the selected bands of the selected passes.
 
-    Same request shape as /landsat/process (scene_ids, process_type, bounds,
-    bands). Follow the job on the processing page.
+    Same request shape and URL layout as /landsat/process.
     """
+    if request.dataset.upper() != "S5P":
+        raise HTTPException(status_code=400, detail="دیتاست نامعتبر است")
     if request.process_type != "crop":
         raise HTTPException(status_code=400, detail="عملیات پردازشی نامعتبر است")
+
+    bands = [b.strip().lower() for b in request.bands if b.strip()] or list(S5P_BANDS)
+    unknown = [b for b in bands if b not in S5P_BANDS]
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"باند نامعتبر: {', '.join(unknown)}")
     if request.bounds:
         b = request.bounds
         _validate_bounds(b["north"], b["south"], b["east"], b["west"])
@@ -245,8 +565,7 @@ def enqueue_process(request: ProcessRequest):
             "scene_ids": request.scene_ids,
             "message": "در صف برش و ادغام قرار گرفت",
         },
-        {"scene_ids": request.scene_ids, "bands": [b.strip() for b in request.bands if b.strip()],
-         "bounds": request.bounds},
+        {"scene_ids": request.scene_ids, "bands": bands, "bounds": request.bounds},
     )
     return JSONResponse(status_code=202, content={
         "success": True,
@@ -280,170 +599,85 @@ def download_job_file(path: str = Query(...)):
     return FileResponse(file_path, media_type=media, filename=safe_name)
 
 
-# === Helpers ===
-
-def _fetch_item(scene_id: str) -> dict:
-    url = f"https://planetarycomputer.microsoft.com/api/stac/v1/collections/{S5P_COLLECTION}/items/{scene_id}"
-    try:
-        return stac_request("GET", url).json()
-    except Exception:
-        raise HTTPException(status_code=404, detail="گرانول یافت نشد")
-
-
-def _product_of(item: dict) -> str:
-    props = item.get("properties") or {}
-    product = str(props.get("s5p:product_name", "")).lower()
-    if product in S5P_PRODUCTS:
-        return product
-    for key in (item.get("assets") or {}):
-        if key in S5P_PRODUCTS:
-            return key
-    raise HTTPException(status_code=404, detail="محصول Sentinel-5P یافت نشد")
-
-
-def _download_nc(href: str, dest: Path) -> Path:
-    session = _get_http_session()
-    signed = sign_asset_url(href)
-    try:
-        response = session.get(signed, stream=True, timeout=(30, 600))
-        response.raise_for_status()
-    except requests.RequestException as error:
-        raise RuntimeError(f"دانلود فایل NetCDF ناموفق بود: {error}")
-    with open(dest, "wb") as handle:
-        for chunk in response.iter_content(chunk_size=1 << 20):
-            if chunk:
-                handle.write(chunk)
-    response.close()
-    return dest
-
-
-def _read_subdataset(nc_path: Path, variable: str) -> Optional[np.ndarray]:
-    path = f'netcdf:"{nc_path}"://PRODUCT/{variable}'
-    try:
-        with rasterio.open(path) as ds:
-            return ds.read(1)
-    except Exception:
-        return None
-
-
-# === Job execution: grid the swath granules onto an equirectangular grid ===
+# === Job execution ===
 
 def _run_job(job_id: str, payload: dict) -> None:
     scene_ids = payload["scene_ids"]
-    requested_bands = payload["bands"]
+    bands = payload["bands"]
     bounds = payload.get("bounds")
 
     JOBS.update_job(job_id, status="running",
                     started_at=datetime.utcnow().isoformat(), progress=5,
-                    message="در حال دریافت اطلاعات گرانول‌ها...")
-    items = [item for item in (_fetch_item(scene_id) for scene_id in scene_ids)
-             if item]
-    if not items:
-        raise RuntimeError("هیچ‌کدام از گرانول‌های انتخاب‌شده یافت نشد")
+                    message="در حال دریافت اطلاعات صحنه‌ها...")
+    entries = [_resolve_pass(scene_id) for scene_id in scene_ids]
 
-    # Output grid: the request bounds, or the union of the granule bboxes.
     if bounds:
-        west, south, east, north = bounds["west"], bounds["south"], bounds["east"], bounds["north"]
+        crop = (bounds["west"], bounds["south"], bounds["east"], bounds["north"])
     else:
-        west = min((item.get("bbox") or [180])[0] for item in items)
-        south = min((item.get("bbox") or [0, 90])[1] for item in items)
-        east = max((item.get("bbox") or [-180])[2] for item in items)
-        north = max((item.get("bbox") or [0, -90])[3] for item in items)
-    res = max(0.01, max(east - west, north - south) / 1000)
-    width = max(1, int(round((east - west) / res)))
-    height = max(1, int(round((north - south) / res)))
-    transform = rasterio.Affine(res, 0.0, west, 0.0, -res, north)
+        west = min(e["bbox"][0] for e in entries if e["bbox"])
+        south = min(e["bbox"][1] for e in entries if e["bbox"])
+        east = max(e["bbox"][2] for e in entries if e["bbox"])
+        north = max(e["bbox"][3] for e in entries if e["bbox"])
+        crop = (west, south, east, north)
 
-    # Bands default to the variables of the first granule's product.
-    product = _product_of(items[0])
-    bands = requested_bands or S5P_VARIABLES.get(product, ["qa_value"])
-
-    sums: Dict[str, np.ndarray] = {band: np.zeros((height, width), dtype="float64") for band in bands}
-    counts: Dict[str, np.ndarray] = {band: np.zeros((height, width), dtype="uint32") for band in bands}
-    missing: List[str] = []
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        for index, item in enumerate(items, start=1):
-            JOBS.update_job(job_id, progress=5 + int(85 * (index - 1) / len(items)),
-                            message=f"در حال پردازش گرانول {index} از {len(items)}...")
-            href = (item.get("assets") or {}).get(_product_of(item), {}).get("href")
-            if not href:
+    generated: List[Path] = []
+    empty_bands: List[str] = []
+    try:
+        outputs: List[Tuple[str, Path]] = []
+        for index, band in enumerate(bands, start=1):
+            JOBS.update_job(job_id, progress=5 + int(85 * (index - 1) / len(bands)),
+                            message=f"در حال شبکه‌بندی و ادغام باند {BAND_LABELS.get(band, band)}...")
+            granules = []
+            for entry in entries:
+                item = entry["granules"].get(band)
+                href = (item.get("assets") or {}).get(band, {}).get("href") if item else None
+                if href:
+                    granules.append((href, band))
+            if not granules:
+                empty_bands.append(band)
                 continue
-            nc_path = _download_nc(href, Path(tmpdir) / f"{item.get('id', index)}.nc")
+            result = _grid_variable(granules, crop)
+            if result is None:
+                empty_bands.append(band)
+                continue
+            grid, transform, valid = result
+            filename = f"S5P_{band}_{uuid.uuid4().hex[:8]}.tif"
+            tif_path = _write_grid(DOWNLOAD_DIR / filename, grid, transform, band)
+            generated.append(tif_path)
+            outputs.append((f"S5P_{band}.tif", tif_path))
+
+        if not outputs:
+            raise RuntimeError(
+                "داده معتبری در محدوده انتخابی یافت نشد؛ "
+                "صحنه‌های دیگری را انتخاب کنید یا محدوده را تغییر دهید"
+            )
+
+        if len(outputs) == 1:
+            download_name = outputs[0][1].name
+        else:
+            zip_name = f"s5p_{uuid.uuid4().hex[:8]}.zip"
+            zip_path = DOWNLOAD_DIR / zip_name
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
+                for arcname, tif_path in outputs:
+                    archive.write(tif_path, arcname)
+            generated.append(zip_path)
+            download_name = zip_name
+
+        message = "فایل رستر آماده دانلود است (EPSG:4326)"
+        if empty_bands:
+            message += " — بدون داده در این محدوده: " + "، ".join(
+                BAND_LABELS.get(b, b) for b in empty_bands)
+        JOBS.update_job(job_id, status="success", progress=100,
+                        finished_at=datetime.utcnow().isoformat(),
+                        download_url=f"/s5p/file-download?path={download_name}",
+                        message=message)
+    except Exception as error:
+        JOBS.update_job(job_id, status="failed",
+                        finished_at=datetime.utcnow().isoformat(), error=str(error))
+    finally:
+        for path in generated[:-1]:
             try:
-                lat = _read_subdataset(nc_path, "latitude")
-                lon = _read_subdataset(nc_path, "longitude")
-                if lat is None or lon is None:
-                    missing.append(f"{item.get('id', '')}:geolocation")
-                    continue
-                rows = ((north - lat) / res).astype("int64")
-                cols = ((lon - west) / res).astype("int64")
-                inside = (rows >= 0) & (rows < height) & (cols >= 0) & (cols < width) & \
-                    np.isfinite(lat) & np.isfinite(lon)
-
-                for band in bands:
-                    data = _read_subdataset(nc_path, band)
-                    if data is None:
-                        if band not in missing:
-                            missing.append(band)
-                        continue
-                    valid = inside & np.isfinite(data) & (np.abs(data) < 1e30)
-                    np.add.at(sums[band], (rows[valid], cols[valid]), data[valid].astype("float64"))
-                    np.add.at(counts[band], (rows[valid], cols[valid]), 1)
-            finally:
-                try:
-                    nc_path.unlink()
-                except OSError:
-                    pass
-
-        JOBS.update_job(job_id, progress=92, message="در حال نوشتن خروجی‌ها...")
-        generated: List[Path] = []
-        try:
-            outputs: List[Tuple[str, Path]] = []
-            for band in bands:
-                out = np.full((height, width), NC_FILL, dtype="float32")
-                has = counts[band] > 0
-                if not has.any() and band not in missing:
-                    missing.append(f"{band}:بدون داده")
-                out[has] = (sums[band][has] / counts[band][has]).astype("float32")
-                filename = f"S5P_{band}_{uuid.uuid4().hex[:8]}.tif"
-                tif_path = DOWNLOAD_DIR / filename
-                tif_path.parent.mkdir(parents=True, exist_ok=True)
-                with rasterio.open(
-                    tif_path, "w", driver="GTiff", height=height, width=width,
-                    count=1, dtype="float32", crs="EPSG:4326", transform=transform,
-                    nodata=NC_FILL, compress="deflate", tiled=True,
-                ) as dst:
-                    dst.write(out, 1)
-                    dst.set_band_description(1, band)
-                generated.append(tif_path)
-                outputs.append((f"S5P_{band}.tif", tif_path))
-
-            if len(outputs) == 1:
-                download_name = outputs[0][1].name
-            else:
-                zip_name = f"s5p_{uuid.uuid4().hex[:8]}.zip"
-                zip_path = DOWNLOAD_DIR / zip_name
-                with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
-                    for arcname, tif_path in outputs:
-                        archive.write(tif_path, arcname)
-                generated.append(zip_path)
-                download_name = zip_name
-
-            message = "فایل رستر آماده دانلود است"
-            if missing:
-                message += f" (بدون داده: {', '.join(sorted(set(missing)))})"
-            JOBS.update_job(job_id, status="success", progress=100,
-                            finished_at=datetime.utcnow().isoformat(),
-                            download_url=f"/s5p/file-download?path={download_name}",
-                            message=message)
-        except Exception as error:
-            JOBS.update_job(job_id, status="failed",
-                            finished_at=datetime.utcnow().isoformat(), error=str(error))
-        finally:
-            for path in generated[:-1]:
-                try:
-                    if path.exists():
-                        path.unlink()
-                except OSError:
-                    pass
+                if path.exists():
+                    path.unlink()
+            except OSError:
+                pass

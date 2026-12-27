@@ -36,17 +36,6 @@ const SearchModule = (() => {
         { value: 'extent', label: 'حداکثر گستره آب (Max Extent)' },
         { value: 'transitions', label: 'گذارها (Transitions)' },
     ];
-    const S5P_PRODUCT_OPTIONS = [
-        { value: 'no2', label: 'دی‌اکسید نیتروژن (NO₂)' },
-        { value: 'so2', label: 'دی‌اکسید گوگرد (SO₂)' },
-        { value: 'o3', label: 'ازن کل (O₃)' },
-        { value: 'o3-tcl', label: 'ازن تروپوسفری (O₃ TCL)' },
-        { value: 'co', label: 'مونوکسید کربن (CO)' },
-        { value: 'hcho', label: 'فرمالدهید (HCHO)' },
-        { value: 'ch4', label: 'متان (CH₄)' },
-        { value: 'cloud', label: 'ابر (Cloud Fraction)' },
-        { value: 'aer-ai', label: 'شاخص اروسول (Aerosol Index)' },
-    ];
 
     // Approximate ground resolution (m/px) of web-mercator tiles by zoom level
     const GEH_ZOOM_RESOLUTIONS = {
@@ -233,10 +222,6 @@ const SearchModule = (() => {
         if (jrc && !jrc.children.length) {
             const selected = new Set(AppState.searchCriteria.jrcLayers || JRC_LAYER_OPTIONS.map(o => o.value));
             jrc.innerHTML = JRC_LAYER_OPTIONS.map(option => `<div class="col-6"><label class="form-check small"><input class="form-check-input jrc-layer-checkbox" type="checkbox" value="${option.value}" ${selected.has(option.value) ? 'checked' : ''}> <span>${option.label}</span></label></div>`).join('');
-        }
-        const s5p = document.getElementById('s5pProduct');
-        if (s5p && !s5p.options.length) {
-            s5p.innerHTML = S5P_PRODUCT_OPTIONS.map(option => `<option value="${option.value}">${option.label}</option>`).join('');
         }
     }
 
@@ -488,8 +473,6 @@ const SearchModule = (() => {
             ghsYears: [...document.querySelectorAll('.ghs-year-checkbox:checked')].map(input => Number(input.value)),
             worldcoverYears: [...document.querySelectorAll('.wc-year-checkbox:checked')].map(input => Number(input.value)),
             jrcLayers: [...document.querySelectorAll('.jrc-layer-checkbox:checked')].map(input => input.value),
-            s5pProduct: document.getElementById('s5pProduct')?.value || 'no2',
-            s5pMode: document.getElementById('s5pMode')?.value || 'all',
             minmagnitude: parseOptionalNumber('eqMinMagnitude'), maxmagnitude: parseOptionalNumber('eqMaxMagnitude'),
             mindepth: parseOptionalNumber('eqMinDepth'), maxdepth: parseOptionalNumber('eqMaxDepth'),
             alertlevel: document.getElementById('eqAlertLevel')?.value || '',
@@ -592,7 +575,6 @@ const SearchModule = (() => {
                 return;
             }
         } else if (isS5p) {
-            criteria.cloudMax = null;
             if (!criteria.dateFrom || !criteria.dateTo) {
                 showToast('برای جستجوی Sentinel-5P، بازه زمانی الزامی است', 'warning');
                 return;
@@ -714,12 +696,6 @@ const SearchModule = (() => {
                     }
                     if (isJrc && criteria.jrcLayers?.length) {
                         params.push({ label: 'لایه‌های JRC GSW', value: criteria.jrcLayers.join('، ') });
-                    }
-                    if (isS5p) {
-                        params.push({ label: 'محصول Sentinel-5P', value: criteria.s5pProduct.toUpperCase() });
-                        if (criteria.s5pMode && criteria.s5pMode !== 'all') {
-                            params.push({ label: 'حالت پردازش', value: criteria.s5pMode });
-                        }
                     }
                     if (isOsm && criteria.tags) {
                         params.push({ label: 'تگها', value: criteria.tags.map(t => `${t.key}${t.value ? '=' + t.value : ''}${t.any ? ' (هر مقدار)' : ''}`).join(', ') });
