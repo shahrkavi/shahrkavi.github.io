@@ -609,25 +609,18 @@ def search_s5p(
 
 
 @router.get("/download-links")
-def download_links(
-    scene_id: str = Query(...),
-    north: Optional[float] = Query(None), south: Optional[float] = Query(None),
-    east: Optional[float] = Query(None), west: Optional[float] = Query(None),
-):
+def download_links(scene_id: str = Query(...)):
     """Raw NetCDF + georeferenced GeoTIFF links for each band of a pass.
 
-    When the search bounds are given, only the raw segments covering the
-    area are listed for segmented (NRTI) granules.
+    Downloads always cover the ENTIRE scene as stored on Microsoft's servers
+    (all segments for NRTI passes, the full-orbit file for OFFL). Cropping to
+    an area happens only in the processing job.
     """
     entry = _resolve_pass(scene_id)
-    bounds = None
-    if None not in (north, south, east, west):
-        _validate_bounds(north, south, east, west)
-        bounds = (west, south, east, north)
 
     links = []
     for band in sorted(entry["granules"], key=S5P_BANDS.index):
-        for item in _select_granules(entry, band, bounds):
+        for item in _select_granules(entry, band, None):
             href = (item.get("assets") or {}).get(band, {}).get("href")
             if not href:
                 continue
@@ -640,13 +633,10 @@ def download_links(
                 "filename": filename,
             })
         if entry["granules"].get(band):
-            geo_params = f"scene_id={scene_id}&band={band}"
-            if bounds:
-                geo_params += f"&north={north}&south={south}&east={east}&west={west}"
             links.append({
                 "band": band,
-                "label": f"{BAND_LABELS.get(band, band)} — GeoTIFF ژئومرجع‌شده",
-                "url": f"/s5p/geotiff?{geo_params}",
+                "label": f"{BAND_LABELS.get(band, band)} — GeoTIFF ژئومرجع‌شده (کل صحنه)",
+                "url": f"/s5p/geotiff?scene_id={scene_id}&band={band}",
                 "filename": f"S5P_{band}_{scene_id}.tif",
             })
     if not links:
@@ -661,37 +651,28 @@ def download_links(
 
 
 @router.get("/geotiff")
-def download_geotiff(
-    scene_id: str = Query(...), band: str = Query(...),
-    north: Optional[float] = Query(None), south: Optional[float] = Query(None),
-    east: Optional[float] = Query(None), west: Optional[float] = Query(None),
-):
-    """Georeferenced (EPSG:4326) GeoTIFF of one band of one pass."""
+def download_geotiff(scene_id: str = Query(...), band: str = Query(...)):
+    """Georeferenced (EPSG:4326) GeoTIFF of one band of a pass, covering the
+    ENTIRE scene. Cropping to an area happens only in the processing job."""
     band = band.lower()
     if band not in S5P_BANDS:
         raise HTTPException(status_code=400, detail="باند Sentinel-5P نامعتبر است")
     entry = _resolve_pass(scene_id)
 
-    bounds = None
-    if None not in (north, south, east, west):
-        _validate_bounds(north, south, east, west)
-        bounds = (west, south, east, north)
-    granules = _select_granules(entry, band, bounds)
+    granules = _select_granules(entry, band, None)
     if not granules:
         raise HTTPException(status_code=404, detail="فایل این باند یافت نشد")
 
-    if bounds is None:
-        west = min(item["bbox"][0] for item in granules if item.get("bbox"))
-        south = min(item["bbox"][1] for item in granules if item.get("bbox"))
-        east = max(item["bbox"][2] for item in granules if item.get("bbox"))
-        north = max(item["bbox"][3] for item in granules if item.get("bbox"))
-        bounds = (west, south, east, north)
+    west = min(item["bbox"][0] for item in granules if item.get("bbox"))
+    south = min(item["bbox"][1] for item in granules if item.get("bbox"))
+    east = max(item["bbox"][2] for item in granules if item.get("bbox"))
+    north = max(item["bbox"][3] for item in granules if item.get("bbox"))
+    bounds = (west, south, east, north)
 
     entries = [((item.get("assets") or {}).get(band, {}).get("href"), band)
                for item in granules if (item.get("assets") or {}).get(band, {}).get("href")]
 
-    cache_name = (f"s5p_{scene_id}_{band}_"
-                  + "_".join(f"{value:.2f}" for value in bounds)
+    cache_name = (f"s5p_{scene_id}_{band}_full_"
                   + f"_{uuid.uuid4().hex[:6]}.tif")
     out_path = DOWNLOAD_DIR / cache_name
 

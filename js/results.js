@@ -1969,15 +1969,6 @@ tbody.innerHTML = currentResults.map(item => `
     function showBandDownloadModal(sceneId) {
         const dataset = AppState.searchCriteria.dataset || '';
         const params = new URLSearchParams({ scene_id: sceneId, dataset });
-        // Let the backend pick the granule segments covering the search area
-        // (live Sentinel-5P passes arrive as many short NRTI segments).
-        const c = AppState.searchCriteria;
-        if ([c.north, c.south, c.east, c.west].every(Number.isFinite)) {
-            params.set('north', c.north);
-            params.set('south', c.south);
-            params.set('east', c.east);
-            params.set('west', c.west);
-        }
 
         showToast('در حال دریافت لینک‌های دانلود...', 'info');
 
