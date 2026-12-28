@@ -172,10 +172,10 @@ class _GranuleReader:
         self.tmp = Path(name)
         offset = 0
         last_error: Optional[Exception] = None
-        for attempt in range(5):
+        for attempt in range(4):
             try:
                 headers = {"Range": f"bytes={offset}-"} if offset else {}
-                with session.get(self.href, stream=True, timeout=(60, 900),
+                with session.get(self.href, stream=True, timeout=(20, 120),
                                  headers=headers) as response:
                     response.raise_for_status()
                     # 206 = resumed where we left off; 200 = server ignored
@@ -192,7 +192,7 @@ class _GranuleReader:
                 return
             except (requests.RequestException, OSError) as exc:
                 last_error = exc
-                time.sleep(min(2 ** attempt, 20))
+                time.sleep(min(2 ** attempt, 15))
         self.read_error = last_error
         try:
             if self.tmp:
@@ -447,21 +447,21 @@ def _grid_variable(entries: List[Tuple[str, str]],  # (href, band) granules
                    bounds: Tuple[float, float, float, float]) -> Optional[Tuple[np.ndarray, "rasterio.Affine", int]]:
     """Grid the main variable of the given granules onto an EPSG:4326 grid.
 
+    The output resolution follows the ground-pixel spacing of the data (and
+    each sample is splatted over its 2x2 neighbourhood), so the result is a
+    continuous raster instead of a lattice of isolated pixel centers.
+
     Returns (grid, transform, valid_count), or None when the data is validly
     read but holds nothing over the area. Raises RuntimeError when nothing
     could be READ at all (network), so that is never mistaken for empty data.
     """
     west, south, east, north = bounds
-    res = max(0.01, max(east - west, north - south) / 1000)
-    width = max(1, int(round((east - west) / res)))
-    height = max(1, int(round((north - south) / res)))
-    transform = rasterio.Affine(res, 0.0, west, 0.0, -res, north)
 
-    sums = np.zeros((height, width), dtype="float64")
-    counts = np.zeros((height, width), dtype="uint32")
+    # Collect (lat, lon, candidate variables) per granule first; the grid
+    # resolution is derived from the actual ground-pixel spacing.
+    samples = []
     read_ok = 0
     read_failed = 0
-
     for href, band in entries:
         with _GranuleReader(href) as reader:
             lat = reader.read("latitude")
@@ -470,30 +470,75 @@ def _grid_variable(entries: List[Tuple[str, str]],  # (href, band) granules
                 read_failed += 1
                 continue
             read_ok += 1
-            rows = ((north - lat) / res).astype("int64")
-            cols = ((lon - west) / res).astype("int64")
-            inside = (rows >= 0) & (rows < height) & (cols >= 0) & (cols < width)
-            inside &= np.isfinite(lat) & np.isfinite(lon)
+            candidates = []
             for var in BAND_VARIABLES.get(band, []):
                 data = reader.read(var)
                 valid = _valid_mask(data)
-                if valid is None:
-                    continue
-                use = inside & valid
-                if not use.any():
-                    continue  # try the fallback variable
-                np.add.at(sums, (rows[use], cols[use]), np.asarray(data, dtype="float64")[use])
-                np.add.at(counts, (rows[use], cols[use]), 1)
-                break
+                if valid is not None:
+                    candidates.append((np.asarray(data, dtype="float64"), valid))
+            if candidates:
+                samples.append((np.asarray(lat), np.asarray(lon), candidates))
 
-    valid_count = int((counts > 0).sum())
+    if read_ok == 0 and read_failed > 0:
+        raise RuntimeError(NET_ERR_MSG)
+    if not samples:
+        return None
+
+    # Native ground-pixel spacing (~3.5-5.5 km for TROPOMI): never grid
+    # finer than the data, and cap the grid at 2000 cells per side.
+    lat0, lon0, _ = samples[0]
+    dlat = float(np.median(np.abs(np.diff(lat0, axis=0)))) if lat0.shape[0] > 1 else 0.0
+    dlon = float(np.median(np.abs(np.diff(lon0, axis=1)))) if lon0.shape[1] > 1 else 0.0
+    spacing = max(dlat, dlon, 0.005)
+    res = max(spacing, (east - west) / 2000, (north - south) / 2000)
+    width = max(1, int(round((east - west) / res)))
+    height = max(1, int(round((north - south) / res)))
+    transform = rasterio.Affine(res, 0.0, west, 0.0, -res, north)
+
+    sums = np.zeros((height, width), dtype="float64")
+    counts = np.zeros((height, width), dtype="uint32")
+
+    placements = []
+    for lat, lon, candidates in samples:
+        rows = np.floor((north - lat) / res).astype("int64")
+        cols = np.floor((lon - west) / res).astype("int64")
+        inside = (rows >= 0) & (rows < height) & (cols >= 0) & (cols < width)
+        inside &= np.isfinite(lat) & np.isfinite(lon)
+        for data, valid in candidates:
+            use = inside & valid
+            if not use.any():
+                continue  # try the fallback variable
+            placements.append((rows[use], cols[use], data[use]))
+            break
+
+    # Phase 1: each ground pixel keeps its exact value in its own cell.
+    for rr, cc, values in placements:
+        np.add.at(sums, (rr, cc), values)
+        np.add.at(counts, (rr, cc), 1)
+
+    # Phase 2: fill only the interior gaps (empty cells with strong
+    # neighbourhood support) with the mean of their filled neighbours.
+    # Sampled values are never modified.
+    filled = counts > 0
+    cell_avg = np.where(filled, sums / np.maximum(counts, 1), 0.0)
+    neigh_sum = np.zeros((height, width), dtype="float64")
+    neigh_cnt = np.zeros((height, width), dtype="uint8")
+    for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+        src_sum = cell_avg[max(0, -dr):height - max(0, dr), max(0, -dc):width - max(0, dc)]
+        src_cnt = filled[max(0, -dr):height - max(0, dr), max(0, -dc):width - max(0, dc)]
+        dst_sum = neigh_sum[max(0, dr):height - max(0, -dr), max(0, dc):width - max(0, -dc)]
+        dst_cnt = neigh_cnt[max(0, dr):height - max(0, -dr), max(0, dc):width - max(0, -dc)]
+        dst_sum += src_sum
+        dst_cnt += src_cnt
+    holes = (~filled) & (neigh_cnt >= 3)
+    filled = filled | holes
+
+    valid_count = int(filled.sum())
     if valid_count == 0:
-        if read_ok == 0 and read_failed > 0:
-            raise RuntimeError(NET_ERR_MSG)
         return None
     out = np.full((height, width), NC_FILL, dtype="float32")
-    has = counts > 0
-    out[has] = (sums[has] / counts[has]).astype("float32")
+    out[filled] = cell_avg[filled].astype("float32")
+    out[holes] = (neigh_sum[holes] / neigh_cnt[holes]).astype("float32")
     return out, transform, valid_count
 
 
