@@ -41,7 +41,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from jobqueue import JobQueue
-from landsat import fetch_all_stac_items, sign_asset_url, stac_request, _get_http_session
+from landsat import (STAC_BASE_URL, fetch_all_stac_items, sign_asset_url,
+                     stac_request, _get_http_session)
 from pc_common import VSICURL_ENV
 
 router = APIRouter()
@@ -94,9 +95,16 @@ FULL_ORBIT_RANK = 2
 # search: they run under a hard wall-clock budget and any pass left unmeasured
 # is returned unfiltered (fail open). Metric reads never fall back to
 # downloading a whole granule.
-METRIC_BUDGET = 15.0  # seconds
+METRIC_BUDGET = 12.0  # seconds
+DISCOVERY_BUDGET = 25.0  # seconds for the STAC pass-discovery query
 DISCOVERY_LIMIT = 500  # items fetched to find passes (one product only)
 DISCOVERY_PRODUCT = "no2"
+
+# Repeat searches (especially retries right after a hiccup) return from a
+# short-lived cache instead of re-querying the catalog.
+_SEARCH_CACHE: Dict[str, tuple] = {}
+_SEARCH_CACHE_LOCK = threading.Lock()
+SEARCH_CACHE_TTL = 600.0  # seconds
 
 _GEO_TIFF_SEMAPHORE = threading.Semaphore(2)
 _METRICS_CACHE: Dict[str, tuple] = {}
@@ -321,6 +329,50 @@ def _pass_metrics(href: str, bounds: Tuple[float, float, float, float]) -> Tuple
 # Recent passes arrive as many short NRTI segments per band; final processing
 # (OFFL/RPRO) replaces them with one full-orbit file per band. All candidates
 # are kept and the right ones for an area are chosen at use time.
+
+def _discovery_items(body: dict, max_items: int) -> List[dict]:
+    """STAC items under a wall-clock budget.
+
+    Returns whatever pages arrived before DISCOVERY_BUDGET expires (possibly
+    empty on a bad link) instead of letting one slow query push the whole
+    search past the gateway timeout.
+    """
+    session = _get_http_session()
+    items: List[dict] = []
+    seen = set()
+    request_url = f"{STAC_BASE_URL}/search"
+    request_body = dict(body)
+    request_body["limit"] = min(max_items, 250)
+    deadline = time.time() + DISCOVERY_BUDGET
+    while request_url and len(items) < max_items:
+        remaining = deadline - time.time()
+        if remaining <= 2:
+            break
+        try:
+            response = session.post(
+                request_url, json=request_body,
+                timeout=(10, min(25.0, remaining)),
+                headers={"Accept": "application/geo+json, application/json"},
+            )
+            response.raise_for_status()
+            page = response.json()
+        except Exception:
+            break
+        for feature in page.get("features", []):
+            feature_id = feature.get("id")
+            if feature_id and feature_id not in seen:
+                seen.add(feature_id)
+                items.append(feature)
+        next_link = next(
+            (link for link in page.get("links", []) if link.get("rel") == "next"),
+            None,
+        )
+        if not next_link or len(items) >= max_items:
+            break
+        request_url = next_link.get("href")
+        if str(next_link.get("method", "GET")).upper() == "POST":
+            request_body = next_link.get("body") or request_body
+    return items
 
 def _mode_rank(item: dict) -> int:
     props = item.get("properties") or {}
@@ -593,6 +645,12 @@ def search_s5p(
     if not dateFrom or not dateTo or dateFrom > dateTo:
         raise HTTPException(status_code=400, detail="بازه زمانی نامعتبر است")
 
+    cache_key = f"{west:.2f},{south:.2f},{east:.2f},{north:.2f}|{dateFrom}|{dateTo}|{cloudMax}|{limit}"
+    with _SEARCH_CACHE_LOCK:
+        cached = _SEARCH_CACHE.get(cache_key)
+    if cached and time.time() - cached[0] < SEARCH_CACHE_TTL:
+        return cached[1]
+
     body = {
         "collections": [S5P_COLLECTION],
         "bbox": [west, south, east, north],
@@ -605,11 +663,10 @@ def search_s5p(
         "filter-lang": "cql2-json",
         "sortby": [{"field": "datetime", "direction": "desc"}],
     }
-    try:
-        items, _ = fetch_all_stac_items(body, DISCOVERY_LIMIT)
-    except Exception:
+    items = _discovery_items(body, DISCOVERY_LIMIT)
+    if not items:
         body.pop("sortby", None)  # older servers may not support sorting
-        items, _ = fetch_all_stac_items(body, DISCOVERY_LIMIT)
+        items = _discovery_items(body, DISCOVERY_LIMIT)
     passes = _group_passes(items)[:limit]
 
     # Metrics decide "valuable results": passes with no valid data over the
@@ -651,13 +708,18 @@ def search_s5p(
             continue
         rows.append(_pass_scene(entry, (west, south, east, north), cloud_pct, coverage_pct))
 
-    return {
+    response = {
         "success": True,
         "data": rows,
         "total": len(rows),
         "message": f"{len(rows)} صحنه Sentinel-5P یافت شد" if rows
         else "صحنه Sentinel-5P با داده معتبر در این محدوده یافت نشد",
     }
+    with _SEARCH_CACHE_LOCK:
+        if len(_SEARCH_CACHE) >= 500:
+            _SEARCH_CACHE.clear()
+        _SEARCH_CACHE[cache_key] = (time.time(), response)
+    return response
 
 
 @router.get("/download-links")
