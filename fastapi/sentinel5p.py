@@ -620,12 +620,10 @@ def search_s5p(
 
 @router.get("/download-links")
 def download_links(scene_id: str = Query(...)):
-    """Raw NetCDF + georeferenced GeoTIFF links for each band of a scene.
-
-    Exactly one entry per band and format: the raw download is the band's
-    file straight from Microsoft's servers (a single labeled ZIP when the
-    live scene is delivered as several segments), and the GeoTIFF covers
-    the entire scene. Cropping happens only in the processing job.
+    """Download links for one scene: one direct Microsoft URL per raw file
+    (labeled with the segment time range when a band arrives as several
+    segments) plus one whole-scene GeoTIFF entry per band. Cropping happens
+    only in the processing job.
     """
     entry = _resolve_pass(scene_id)
 
@@ -636,29 +634,30 @@ def download_links(scene_id: str = Query(...)):
         for item in _select_granules(entry, band, None):
             href = (item.get("assets") or {}).get(band, {}).get("href")
             if href:
-                files.append(href)
-        if len(files) == 1:
-            filename = str(files[0]).split("/")[-1].split("?")[0]
+                files.append((item, href))
+        if not files:
+            continue
+        for item, href in files:
+            filename = str(href).split("/")[-1].split("?")[0]
+            if len(files) > 1:
+                props = item.get("properties") or {}
+                start = str(props.get("start_datetime") or "")[11:16]
+                end = str(props.get("end_datetime") or "")[11:16]
+                raw_label = f"{label} — NetCDF خام ({start}–{end} UTC)"
+            else:
+                raw_label = f"{label} — NetCDF خام"
             links.append({
                 "band": band,
-                "label": f"{label} — NetCDF خام",
-                "url": sign_asset_url(files[0]),
+                "label": raw_label,
+                "url": sign_asset_url(href),
                 "filename": filename,
             })
-        elif len(files) > 1:
-            links.append({
-                "band": band,
-                "label": f"{label} — NetCDF خام ({len(files)} بخش — کل صحنه)",
-                "url": f"/s5p/download-segments?scene_id={scene_id}&band={band}",
-                "filename": f"S5P_{band}_{scene_id}.zip",
-            })
-        if files:
-            links.append({
-                "band": band,
-                "label": f"{label} — GeoTIFF ژئومرجع‌شده (کل صحنه)",
-                "url": f"/s5p/geotiff?scene_id={scene_id}&band={band}",
-                "filename": f"S5P_{band}_{scene_id}.tif",
-            })
+        links.append({
+            "band": band,
+            "label": f"{label} — GeoTIFF ژئومرجع‌شده (کل صحنه)",
+            "url": f"/s5p/geotiff?scene_id={scene_id}&band={band}",
+            "filename": f"S5P_{band}_{scene_id}.tif",
+        })
     if not links:
         raise HTTPException(status_code=404, detail="فایلی برای دانلود یافت نشد")
     return JSONResponse(content={
@@ -668,59 +667,6 @@ def download_links(scene_id: str = Query(...)):
         "total": len(links),
         "skipped": [],
     })
-
-
-@router.get("/download-segments")
-def download_segments(scene_id: str = Query(...), band: str = Query(...)):
-    """ZIP of the raw NetCDF files of one band of a scene (entire scene,
-    unmodified files from Microsoft's servers)."""
-    band = band.lower()
-    if band not in S5P_BANDS:
-        raise HTTPException(status_code=400, detail="باند Sentinel-5P نامعتبر است")
-    entry = _resolve_pass(scene_id)
-    granules = _select_granules(entry, band, None)
-    if not granules:
-        raise HTTPException(status_code=404, detail="فایل این باند یافت نشد")
-
-    session = _get_http_session()
-    zip_name = f"s5p_{scene_id}_{band}_raw_{uuid.uuid4().hex[:6]}.zip"
-    zip_path = DOWNLOAD_DIR / zip_name
-    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    missing: List[str] = []
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as archive:
-        for item in granules:
-            href = (item.get("assets") or {}).get(band, {}).get("href")
-            if not href:
-                continue
-            filename = str(href).split("/")[-1].split("?")[0]
-            stored = False
-            for _attempt in range(2):
-                try:
-                    with session.get(sign_asset_url(href), stream=True,
-                                     timeout=(20, 300)) as response:
-                        response.raise_for_status()
-                        with archive.open(filename, "w") as member:
-                            for chunk in response.iter_content(chunk_size=1 << 20):
-                                if chunk:
-                                    member.write(chunk)
-                    stored = True
-                    break
-                except (requests.RequestException, OSError):
-                    continue
-            if not stored:
-                missing.append(filename)
-    if missing and len(missing) == len(granules):
-        try:
-            zip_path.unlink()
-        except OSError:
-            pass
-        raise HTTPException(status_code=502, detail=NET_ERR_MSG)
-    if missing:
-        with zipfile.ZipFile(zip_path, "a", zipfile.ZIP_STORED) as archive:
-            archive.writestr("MISSING.txt",
-                             "فایل‌هایی که دریافت نشدند:\n" + "\n".join(missing))
-    return FileResponse(zip_path, media_type="application/zip",
-                        filename=f"S5P_{band}_{scene_id}.zip")
 
 
 @router.get("/geotiff")
