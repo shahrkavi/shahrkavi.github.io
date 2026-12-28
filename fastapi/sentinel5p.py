@@ -306,10 +306,13 @@ def _pass_metrics(href: str, bounds: Tuple[float, float, float, float]) -> Tuple
         pass
 
     result = (cloud_pct, coverage_pct)
-    with _METRICS_CACHE_LOCK:
-        if len(_METRICS_CACHE) >= _METRICS_CACHE_MAX:
-            _METRICS_CACHE.clear()
-        _METRICS_CACHE[cache_key] = result
+    if cloud_pct is not None or coverage_pct is not None:
+        # Never cache fail-open results: a transient read problem would
+        # otherwise be remembered as "no data" for the whole cache TTL.
+        with _METRICS_CACHE_LOCK:
+            if len(_METRICS_CACHE) >= _METRICS_CACHE_MAX:
+                _METRICS_CACHE.clear()
+            _METRICS_CACHE[cache_key] = result
     return result
 
 
