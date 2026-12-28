@@ -106,7 +106,6 @@ _SEARCH_CACHE: Dict[str, tuple] = {}
 _SEARCH_CACHE_LOCK = threading.Lock()
 SEARCH_CACHE_TTL = 600.0  # seconds
 
-_GEO_TIFF_SEMAPHORE = threading.Semaphore(2)
 _METRICS_CACHE: Dict[str, tuple] = {}
 _METRICS_CACHE_LOCK = threading.Lock()
 _METRICS_CACHE_MAX = 2000
@@ -724,12 +723,12 @@ def search_s5p(
 
 @router.get("/download-links")
 def download_links(scene_id: str = Query(...)):
-    """Download records for one scene — one record per band per format.
+    """Raw-file download records for one scene — one record per band.
 
-    Raw records link the files DIRECTLY on Microsoft's servers (the
-    unmodified scene files; a live band's segments are direct links inside
-    the band's record, labeled with their time range). The GeoTIFF record
-    covers the whole scene. Cropping happens only in the processing job.
+    Records link the files DIRECTLY on Microsoft's servers (the unmodified
+    scene files; a live band's segments are direct links inside the band's
+    record, labeled with their time range). Georeferenced rasters are
+    produced in the processing job, which is where cropping happens too.
     """
     entry = _resolve_pass(scene_id)
 
@@ -767,12 +766,6 @@ def download_links(scene_id: str = Query(...)):
                 "label": f"{label} — NetCDF خام ({len(files)} فایل)",
                 "files": files,
             })
-        links.append({
-            "band": band,
-            "label": f"{label} — GeoTIFF ژئومرجع‌شده (کل صحنه)",
-            "url": f"/s5p/geotiff?scene_id={scene_id}&band={band}",
-            "filename": f"S5P_{band}_{scene_id}.tif",
-        })
     if not links:
         raise HTTPException(status_code=404, detail="فایلی برای دانلود یافت نشد")
     return JSONResponse(content={
@@ -810,23 +803,17 @@ def download_geotiff(scene_id: str = Query(...), band: str = Query(...)):
                   + f"_{uuid.uuid4().hex[:6]}.tif")
     out_path = DOWNLOAD_DIR / cache_name
 
-    acquired = _GEO_TIFF_SEMAPHORE.acquire(timeout=90)
-    if not acquired:
-        raise HTTPException(status_code=503, detail="صف ساخت GeoTIFF شلوغ است؛ لطفاً کمی بعد تلاش کنید")
     try:
-        try:
-            result = _grid_variable(entries, bounds)
-        except RuntimeError as exc:
-            raise HTTPException(status_code=502, detail=str(exc))
-        if result is None:
-            raise HTTPException(
-                status_code=404,
-                detail="داده معتبری برای این باند در محدوده یافت نشد (پاس ماهواره بدون بازیابی معتبر)",
-            )
-        grid, transform, _ = result
-        _write_grid(out_path, grid, transform, band)
-    finally:
-        _GEO_TIFF_SEMAPHORE.release()
+        result = _grid_variable(entries, bounds)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail="داده معتبری برای این باند در محدوده یافت نشد (پاس ماهواره بدون بازیابی معتبر)",
+        )
+    grid, transform, _ = result
+    _write_grid(out_path, grid, transform, band)
 
     return FileResponse(out_path, media_type="image/tiff", filename=f"S5P_{band}.tif")
 
