@@ -28,7 +28,7 @@ import threading
 import time
 import uuid
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -89,6 +89,14 @@ PASS_ID_RE = re.compile(r"^S5P_ORBIT_(\d+)_(\d{8})$")
 # OFFL/RPRO granules cover the whole orbit; NRTI arrives as short segments.
 MODE_RANK = {"OFFL": 3, "RPRO": 2, "NRTI": 1}
 FULL_ORBIT_RANK = 2
+
+# Per-pass search metrics (cloud %, valid coverage) must never hold up a
+# search: they run under a hard wall-clock budget and any pass left unmeasured
+# is returned unfiltered (fail open). Metric reads never fall back to
+# downloading a whole granule.
+METRIC_BUDGET = 15.0  # seconds
+DISCOVERY_LIMIT = 500  # items fetched to find passes (one product only)
+DISCOVERY_PRODUCT = "no2"
 
 _GEO_TIFF_SEMAPHORE = threading.Semaphore(2)
 _METRICS_CACHE: Dict[str, tuple] = {}
@@ -266,7 +274,9 @@ def _pass_metrics(href: str, bounds: Tuple[float, float, float, float]) -> Tuple
     cloud_pct = None
     coverage_pct = None
     try:
-        with _GranuleReader(href) as reader:
+        # Metric reads must stay cheap: no fallback to downloading the whole
+        # granule if range reads fail (fail open instead).
+        with _GranuleReader(href, allow_download_fallback=False) as reader:
             lat = reader.read("latitude")
             lon = reader.read("longitude")
             if lat is None or lon is None:
@@ -433,11 +443,13 @@ def _pass_scene(entry: dict, bounds: Tuple[float, float, float, float],
         "thumbnail": "",
         "tilejson": "",
         "path": str(entry["orbit"]),
-        "row": f"{len(entry['granules'])} باند",
+        "row": f"{len(S5P_BANDS)} باند",
         "size": "نامشخص",
         "quality": "10.0",
         "coveragePercent": coverage_pct if coverage_pct is not None else bbox_cover,
-        "bands": sorted(entry["granules"].keys(), key=S5P_BANDS.index),
+        # Pass discovery runs on one product; the real per-band files are
+        # resolved at download/process time.
+        "bands": list(S5P_BANDS),
     }
 
 
@@ -582,32 +594,59 @@ def search_s5p(
         "collections": [S5P_COLLECTION],
         "bbox": [west, south, east, north],
         "datetime": f"{dateFrom}T00:00:00Z/{dateTo}T23:59:59Z",
-        "limit": SEARCH_LIMIT,
-        "filter": {"op": "in", "args": [{"property": "s5p:product_name"}, S5P_BANDS]},
+        "limit": DISCOVERY_LIMIT,
+        # Pass discovery uses ONE product: live passes arrive as many segment
+        # items per band, so querying all bands would let a single day eat the
+        # item budget of a months-wide search.
+        "filter": {"op": "=", "args": [{"property": "s5p:product_name"}, DISCOVERY_PRODUCT]},
         "filter-lang": "cql2-json",
+        "sortby": [{"field": "datetime", "direction": "desc"}],
     }
-    items, _ = fetch_all_stac_items(body, SEARCH_LIMIT)
+    try:
+        items, _ = fetch_all_stac_items(body, DISCOVERY_LIMIT)
+    except Exception:
+        body.pop("sortby", None)  # older servers may not support sorting
+        items, _ = fetch_all_stac_items(body, DISCOVERY_LIMIT)
     passes = _group_passes(items)[:limit]
 
     # Metrics decide "valuable results": passes with no valid data over the
-    # AOI are dropped, cloudy passes are filtered by the cloud slider.
+    # AOI are dropped, cloudy passes are filtered by the cloud slider. The
+    # whole metric phase is bounded by METRIC_BUDGET; passes left unmeasured
+    # are returned unfiltered (fail open) so the search always returns fast.
     def metric(entry):
-        for band in ("no2", "hcho", "so2", "o3", "co", "ch4"):
-            candidates = _select_granules(entry, band, (west, south, east, north))
-            if candidates:
-                href = (candidates[0].get("assets") or {}).get(band, {}).get("href")
-                if href:
-                    return entry, _pass_metrics(href, (west, south, east, north))
+        try:
+            for band in ("no2", "hcho", "so2", "o3", "co", "ch4"):
+                candidates = _select_granules(entry, band, (west, south, east, north))
+                if candidates:
+                    href = (candidates[0].get("assets") or {}).get(band, {}).get("href")
+                    if href:
+                        return entry, _pass_metrics(href, (west, south, east, north))
+        except Exception:
+            pass
         return entry, (None, None)
 
+    measured = {}
+    pool = ThreadPoolExecutor(max_workers=METRIC_WORKERS)
+    futures = [pool.submit(metric, entry) for entry in passes]
+    try:
+        for future in as_completed(futures, timeout=METRIC_BUDGET):
+            entry, (cloud_pct, coverage_pct) = future.result()
+            measured[entry["id"]] = (cloud_pct, coverage_pct)
+    except Exception:
+        pass  # budget expired (or a worker failed): the rest fail open
+    finally:
+        for future in futures:
+            future.cancel()
+        pool.shutdown(wait=False, cancel_futures=True)
+
     rows = []
-    with ThreadPoolExecutor(max_workers=METRIC_WORKERS) as pool:
-        for entry, (cloud_pct, coverage_pct) in pool.map(metric, passes):
-            if coverage_pct is not None and coverage_pct <= 0:
-                continue
-            if cloud_pct is not None and cloud_pct > cloudMax:
-                continue
-            rows.append(_pass_scene(entry, (west, south, east, north), cloud_pct, coverage_pct))
+    for entry in passes:
+        cloud_pct, coverage_pct = measured.get(entry["id"], (None, None))
+        if coverage_pct is not None and coverage_pct <= 0:
+            continue
+        if cloud_pct is not None and cloud_pct > cloudMax:
+            continue
+        rows.append(_pass_scene(entry, (west, south, east, north), cloud_pct, coverage_pct))
 
     return {
         "success": True,
