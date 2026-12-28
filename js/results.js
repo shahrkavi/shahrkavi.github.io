@@ -1998,17 +1998,27 @@ tbody.innerHTML = currentResults.map(item => `
                 // Build modal content
                 let buttonsHtml = '';
                 response.links.forEach(link => {
+                    // A record is one band x format (like the Landsat band
+                    // modal). A live band's segment files are direct links
+                    // inside its record, each labeled with its time range.
+                    const action = Array.isArray(link.files)
+                        ? `<div class="d-flex flex-wrap gap-1 justify-content-end" style="max-width:60%">` + link.files.map(f => `
+                                <a href="${f.url}" download="${f.filename}"
+                                   class="btn btn-sm btn-outline-primary"
+                                   title="${escapeHtml(f.filename)}">
+                                    <i class="bi bi-download"></i> ${escapeHtml(f.sublabel || 'دانلود')}
+                                </a>`).join('') + `</div>`
+                        : `<a href="${link.url}" download="${link.filename}"
+                              class="btn btn-sm btn-outline-primary">
+                               <i class="bi bi-download"></i> دانلود
+                           </a>`;
                     buttonsHtml += `
                         <div class="d-flex justify-content-between align-items-center py-2 border-bottom">
                             <div>
                                 <span class="fw-medium">${link.label || link.band}</span>
                                 <small class="text-muted d-block">${link.band}</small>
                             </div>
-                            <a href="${link.url}"
-                               download="${link.filename}"
-                               class="btn btn-sm btn-outline-primary">
-                                <i class="bi bi-download"></i> دانلود
-                            </a>
+                            ${action}
                         </div>
                     `;
                 });

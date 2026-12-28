@@ -724,10 +724,12 @@ def search_s5p(
 
 @router.get("/download-links")
 def download_links(scene_id: str = Query(...)):
-    """Download links for one scene: one direct Microsoft URL per raw file
-    (labeled with the segment time range when a band arrives as several
-    segments) plus one whole-scene GeoTIFF entry per band. Cropping happens
-    only in the processing job.
+    """Download records for one scene — one record per band per format.
+
+    Raw records link the files DIRECTLY on Microsoft's servers (the
+    unmodified scene files; a live band's segments are direct links inside
+    the band's record, labeled with their time range). The GeoTIFF record
+    covers the whole scene. Cropping happens only in the processing job.
     """
     entry = _resolve_pass(scene_id)
 
@@ -735,34 +737,35 @@ def download_links(scene_id: str = Query(...)):
     for band in sorted(entry["granules"], key=S5P_BANDS.index):
         label = BAND_LABELS.get(band, band)
         files = []
+        seen = set()
         for item in _select_granules(entry, band, None):
             href = (item.get("assets") or {}).get(band, {}).get("href")
-            if href:
-                files.append((item, href))
+            if not href or href in seen:
+                continue
+            seen.add(href)
+            filename = str(href).split("/")[-1].split("?")[0]
+            match = re.search(r"_(\d{8})T(\d{6})_(\d{8})T(\d{6})_", filename)
+            if match:
+                sublabel = (f"{match.group(2)[:2]}:{match.group(2)[2:4]}–"
+                            f"{match.group(4)[:2]}:{match.group(4)[2:4]} UTC")
+            else:
+                sublabel = filename
+            files.append({"url": sign_asset_url(href), "filename": filename,
+                          "sublabel": sublabel})
         if not files:
             continue
-        for item, href in files:
-            filename = str(href).split("/")[-1].split("?")[0]
-            if len(files) > 1:
-                # The reliable granule time range is encoded in the file name
-                # (..._YYYYMMDDTHHMMSS_YYYYMMDDTHHMMSS_...); the item's
-                # start/end properties cover only part of it.
-                match = re.search(r"_(\d{8})T(\d{6})_(\d{8})T(\d{6})_", filename)
-                if match:
-                    start = f"{match.group(2)[:2]}:{match.group(2)[2:4]}"
-                    end = f"{match.group(4)[:2]}:{match.group(4)[2:4]}"
-                else:
-                    props = item.get("properties") or {}
-                    start = str(props.get("start_datetime") or "")[11:16]
-                    end = str(props.get("end_datetime") or "")[11:16]
-                raw_label = f"{label} — NetCDF خام ({start}–{end} UTC)"
-            else:
-                raw_label = f"{label} — NetCDF خام"
+        if len(files) == 1:
             links.append({
                 "band": band,
-                "label": raw_label,
-                "url": sign_asset_url(href),
-                "filename": filename,
+                "label": f"{label} — NetCDF خام",
+                "url": files[0]["url"],
+                "filename": files[0]["filename"],
+            })
+        else:
+            links.append({
+                "band": band,
+                "label": f"{label} — NetCDF خام ({len(files)} فایل)",
+                "files": files,
             })
         links.append({
             "band": band,
