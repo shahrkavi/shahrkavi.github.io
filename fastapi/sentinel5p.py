@@ -640,9 +640,17 @@ def download_links(scene_id: str = Query(...)):
         for item, href in files:
             filename = str(href).split("/")[-1].split("?")[0]
             if len(files) > 1:
-                props = item.get("properties") or {}
-                start = str(props.get("start_datetime") or "")[11:16]
-                end = str(props.get("end_datetime") or "")[11:16]
+                # The reliable granule time range is encoded in the file name
+                # (..._YYYYMMDDTHHMMSS_YYYYMMDDTHHMMSS_...); the item's
+                # start/end properties cover only part of it.
+                match = re.search(r"_(\d{8})T(\d{6})_(\d{8})T(\d{6})_", filename)
+                if match:
+                    start = f"{match.group(2)[:2]}:{match.group(2)[2:4]}"
+                    end = f"{match.group(4)[:2]}:{match.group(4)[2:4]}"
+                else:
+                    props = item.get("properties") or {}
+                    start = str(props.get("start_datetime") or "")[11:16]
+                    end = str(props.get("end_datetime") or "")[11:16]
                 raw_label = f"{label} — NetCDF خام ({start}–{end} UTC)"
             else:
                 raw_label = f"{label} — NetCDF خام"
