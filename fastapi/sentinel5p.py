@@ -458,26 +458,36 @@ def _grid_variable(entries: List[Tuple[str, str]],  # (href, band) granules
     west, south, east, north = bounds
 
     # Collect (lat, lon, candidate variables) per granule first; the grid
-    # resolution is derived from the actual ground-pixel spacing.
+    # resolution is derived from the actual ground-pixel spacing. Reads run
+    # in parallel — a whole scene may carry many NRTI segments.
     samples = []
     read_ok = 0
     read_failed = 0
-    for href, band in entries:
+
+    def _read_granule(entry):
+        href, band = entry
         with _GranuleReader(href) as reader:
             lat = reader.read("latitude")
             lon = reader.read("longitude")
             if lat is None or lon is None:
-                read_failed += 1
-                continue
-            read_ok += 1
+                return None
             candidates = []
             for var in BAND_VARIABLES.get(band, []):
                 data = reader.read(var)
                 valid = _valid_mask(data)
                 if valid is not None:
                     candidates.append((np.asarray(data, dtype="float64"), valid))
-            if candidates:
-                samples.append((np.asarray(lat), np.asarray(lon), candidates))
+            if not candidates:
+                return None
+            return (np.asarray(lat), np.asarray(lon), candidates)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for result in pool.map(_read_granule, entries):
+            if result is None:
+                read_failed += 1
+            else:
+                read_ok += 1
+                samples.append(result)
 
     if read_ok == 0 and read_failed > 0:
         raise RuntimeError(NET_ERR_MSG)
